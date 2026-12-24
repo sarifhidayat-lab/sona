@@ -1,0 +1,777 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:audio_service/audio_service.dart';
+import 'package:media_kit/media_kit.dart' as mk;
+
+import '../core/crossfade_curve.dart';
+import '../models/download_item.dart';
+import '../models/stream_info.dart';
+import '../models/track.dart';
+import 'database_service.dart';
+import 'download_manager.dart';
+import 'dsp_service.dart';
+import 'home_widget_service.dart';
+import 'network_quality_monitor.dart';
+import 'track_resolver.dart';
+
+enum RepeatMode { off, all, one }
+
+class PlaybackSnapshot {
+  const PlaybackSnapshot({
+    this.currentTrack,
+    this.queue = const [],
+    this.currentIndex = -1,
+    this.isPlaying = false,
+    this.isBuffering = false,
+    this.position = Duration.zero,
+    this.duration = Duration.zero,
+    this.shuffle = false,
+    this.repeatMode = RepeatMode.off,
+    this.activeQualityLabel = '',
+    this.volume = 1.0,
+    this.isMuted = false,
+    this.gaplessEnabled = true,
+    this.crossfadeSeconds = 0,
+    this.error,
+  });
+
+  final Track? currentTrack;
+  final List<Track> queue;
+  final int currentIndex;
+  final bool isPlaying;
+  final bool isBuffering;
+  final Duration position;
+  final Duration duration;
+  final bool shuffle;
+  final RepeatMode repeatMode;
+  final String activeQualityLabel;
+  final double volume;
+  final bool isMuted;
+  final bool gaplessEnabled;
+  final int crossfadeSeconds;
+  final String? error;
+}
+
+/// Self-contained headless-safe audio handler powered by `media_kit` (`libmpv`
+/// audio-only):
+/// - Native playback for FLAC, WAV, ALAC, DSD (.dsf/.dff), MP3 & video audio
+/// - Real-time `af` DSP chain (10/15/29-band EQ + dynaudnorm + alimiter)
+/// - Gapless playback ON by default; lazy secondary player for equal-power
+///   0–12s crossfade (disposed when crossfade is set back to 0)
+/// - Quick Mute preserving exact prior volume
+/// - Android Auto `MediaBrowserService`, adaptive quality, YT 403 fallback,
+///   and Home Screen Widget sync
+class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
+  AppAudioHandler({
+    required this._db,
+    required this._resolver,
+    required this._networkMonitor,
+    required this._downloadManager,
+    required this._widgetService,
+    required this._dsp,
+  }) {
+    _primary = _createAudioOnlyPlayer();
+    _bindPrimaryStreams();
+    unawaited(_loadPlaybackPrefs());
+  }
+
+  static const String _rootFavorites = 'folder:favorites';
+  static const String _rootPlaylists = 'folder:playlists';
+  static const String _rootDownloads = 'folder:downloads';
+  static const String _rootRecent = 'folder:recent';
+
+  final DatabaseService _db;
+  final TrackResolver _resolver;
+  final NetworkQualityMonitor _networkMonitor;
+  final DownloadManager _downloadManager;
+  final HomeWidgetService _widgetService;
+  final DspService _dsp;
+
+  late mk.Player _primary;
+  mk.Player? _secondary; // Lazily allocated ONLY when crossfadeSeconds > 0.
+
+  final StreamController<PlaybackSnapshot> _snapshotController =
+      StreamController<PlaybackSnapshot>.broadcast();
+  final List<StreamSubscription<dynamic>> _primarySubs = [];
+  StreamSubscription<String>? _afSub;
+  StreamSubscription<NetworkTier>? _tierSub;
+
+  Stream<PlaybackSnapshot> get snapshotStream => _snapshotController.stream;
+
+  final List<Track> _queueTracks = [];
+  int _currentIndex = -1;
+  bool _shuffle = false;
+  RepeatMode _repeatMode = RepeatMode.off;
+  StreamTiers? _currentTiers;
+  QualityTier _currentTier = QualityTier.high;
+  bool _playingOffline = false;
+  String _activeQualityLabel = '';
+  String? _lastError;
+  bool _isSwitching = false;
+  bool _isCrossfading = false;
+
+  bool _isPlaying = false;
+  bool _isBuffering = false;
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  double _volume = 1.0;
+  double _preMuteVolume = 1.0;
+  bool _isMuted = false;
+  bool _gaplessEnabled = true;
+  int _crossfadeSeconds = 0;
+
+  Track? get currentTrack =>
+      (_currentIndex >= 0 && _currentIndex < _queueTracks.length)
+          ? _queueTracks[_currentIndex]
+          : null;
+
+  PlaybackSnapshot get snapshot => PlaybackSnapshot(
+        currentTrack: currentTrack,
+        queue: List.unmodifiable(_queueTracks),
+        currentIndex: _currentIndex,
+        isPlaying: _isPlaying,
+        isBuffering: _isBuffering,
+        position: _position,
+        duration: _duration > Duration.zero
+            ? _duration
+            : (currentTrack?.duration ?? Duration.zero),
+        shuffle: _shuffle,
+        repeatMode: _repeatMode,
+        activeQualityLabel: _activeQualityLabel,
+        volume: _isMuted ? 0.0 : _volume,
+        isMuted: _isMuted,
+        gaplessEnabled: _gaplessEnabled,
+        crossfadeSeconds: _crossfadeSeconds,
+        error: _lastError,
+      );
+
+  mk.Player _createAudioOnlyPlayer() {
+    final player = mk.Player(
+      configuration: const mk.PlayerConfiguration(
+        osc: false,
+        title: 'Sona',
+        bufferSize: 16 * 1024 * 1024,
+      ),
+    );
+    _applyAudioOnlyProps(player);
+    unawaited(_applyAfChain(player, _dsp.state.afChain));
+    return player;
+  }
+
+  void _applyAudioOnlyProps(mk.Player player) {
+    final platform = player.platform;
+    if (platform is mk.NativePlayer) {
+      unawaited(platform.setProperty('vid', 'no'));
+      unawaited(platform.setProperty('gapless-audio', _gaplessEnabled ? 'yes' : 'no'));
+    }
+  }
+
+  Future<void> _applyAfChain(mk.Player player, String afChain) async {
+    final platform = player.platform;
+    if (platform is mk.NativePlayer) {
+      try {
+        await platform.setProperty('af', afChain);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _loadPlaybackPrefs() async {
+    final gapless = await _db.getSetting('gapless_enabled');
+    _gaplessEnabled = gapless == null ? true : gapless == '1';
+    final cf = await _db.getSetting('crossfade_sec');
+    _crossfadeSeconds = int.tryParse(cf ?? '0')?.clamp(0, 12) ?? 0;
+    _applyAudioOnlyProps(_primary);
+    _emitSnapshot();
+  }
+
+  void _bindPrimaryStreams() {
+    for (final s in _primarySubs) {
+      unawaited(s.cancel());
+    }
+    _primarySubs.clear();
+
+    _primarySubs.add(_primary.stream.playing.listen((playing) {
+      _isPlaying = playing;
+      _broadcastPlaybackState();
+      _emitSnapshot();
+      unawaited(_widgetService.update(
+        track: currentTrack,
+        isPlaying: playing,
+        qualityLabel: _activeQualityLabel,
+      ));
+    }));
+
+    _primarySubs.add(_primary.stream.buffering.listen((buffering) {
+      _isBuffering = buffering;
+      if (buffering && !_isSwitching && !_playingOffline) {
+        _networkMonitor.reportStall();
+      }
+      _broadcastPlaybackState();
+      _emitSnapshot();
+    }));
+
+    _primarySubs.add(_primary.stream.position.listen((pos) {
+      _position = pos;
+      _maybeStartCrossfade(pos);
+      _broadcastPlaybackState();
+      _emitSnapshot();
+    }));
+
+    _primarySubs.add(_primary.stream.duration.listen((dur) {
+      _duration = dur;
+      _syncMediaItem();
+      _emitSnapshot();
+    }));
+
+    _primarySubs.add(_primary.stream.completed.listen((completed) {
+      if (completed && !_isCrossfading) {
+        unawaited(_onTrackCompleted());
+      }
+    }));
+
+    _afSub ??= _dsp.afChainStream.listen((af) {
+      unawaited(_applyAfChain(_primary, af));
+      if (_secondary != null) unawaited(_applyAfChain(_secondary!, af));
+    });
+
+    _tierSub ??= _networkMonitor.tierStream.listen((netTier) {
+      unawaited(_handleNetworkTierChange(netTier));
+    });
+
+    unawaited(_widgetService.init(onAction: (action) {
+      switch (action) {
+        case 'play_pause':
+          if (_isPlaying) {
+            unawaited(pause());
+          } else {
+            unawaited(play());
+          }
+          break;
+        case 'next':
+          unawaited(skipToNext());
+          break;
+        case 'previous':
+          unawaited(skipToPrevious());
+          break;
+      }
+    }));
+  }
+
+  // ---- Playback Settings ----
+
+  Future<void> setGaplessEnabled(bool enabled) async {
+    _gaplessEnabled = enabled;
+    await _db.setSetting('gapless_enabled', enabled ? '1' : '0');
+    _applyAudioOnlyProps(_primary);
+    _emitSnapshot();
+  }
+
+  Future<void> setCrossfadeSeconds(int seconds) async {
+    final clamped = seconds.clamp(0, 12);
+    _crossfadeSeconds = clamped;
+    await _db.setSetting('crossfade_sec', clamped.toString());
+    if (clamped == 0 && _secondary != null) {
+      final old = _secondary;
+      _secondary = null;
+      await old?.dispose();
+    }
+    _emitSnapshot();
+  }
+
+  Future<void> setVolume(double volume) async {
+    _volume = volume.clamp(0.0, 1.0);
+    if (_volume > 0) _isMuted = false;
+    await _primary.setVolume(_isMuted ? 0.0 : _volume * 100.0);
+    _emitSnapshot();
+  }
+
+  /// Instant one-tap mute/unmute restoring exact prior volume.
+  Future<void> toggleMute() async {
+    if (_isMuted) {
+      _isMuted = false;
+      _volume = _preMuteVolume > 0 ? _preMuteVolume : 1.0;
+      await _primary.setVolume(_volume * 100.0);
+    } else {
+      _preMuteVolume = _volume > 0 ? _volume : 1.0;
+      _isMuted = true;
+      await _primary.setVolume(0.0);
+    }
+    _emitSnapshot();
+  }
+
+  // ---- Queue Management ----
+
+  Future<void> playTracks(List<Track> tracks, {int startIndex = 0}) async {
+    if (tracks.isEmpty) return;
+    _queueTracks
+      ..clear()
+      ..addAll(tracks);
+    _currentIndex = startIndex.clamp(0, _queueTracks.length - 1);
+    queue.add(_queueTracks.map(_trackToMediaItem).toList());
+    await _loadAndPlayCurrent();
+  }
+
+  Future<void> enqueueTrack(Track track) async {
+    _queueTracks.add(track);
+    queue.add(_queueTracks.map(_trackToMediaItem).toList());
+    if (_currentIndex == -1) {
+      _currentIndex = 0;
+      await _loadAndPlayCurrent();
+    } else {
+      _emitSnapshot();
+    }
+  }
+
+  Future<void> removeFromQueue(int index) async {
+    if (index < 0 || index >= _queueTracks.length) return;
+    _queueTracks.removeAt(index);
+    queue.add(_queueTracks.map(_trackToMediaItem).toList());
+    if (_queueTracks.isEmpty) {
+      _currentIndex = -1;
+      await stop();
+      return;
+    }
+    if (index < _currentIndex) {
+      _currentIndex--;
+    } else if (index == _currentIndex) {
+      _currentIndex = _currentIndex.clamp(0, _queueTracks.length - 1);
+      await _loadAndPlayCurrent();
+    } else {
+      _emitSnapshot();
+    }
+  }
+
+  void clearQueue() {
+    _queueTracks.clear();
+    _currentIndex = -1;
+    queue.add(const []);
+    unawaited(stop());
+  }
+
+  void toggleShuffle() {
+    _shuffle = !_shuffle;
+    _emitSnapshot();
+  }
+
+  void cycleRepeatMode() {
+    _repeatMode = switch (_repeatMode) {
+      RepeatMode.off => RepeatMode.all,
+      RepeatMode.all => RepeatMode.one,
+      RepeatMode.one => RepeatMode.off,
+    };
+    _emitSnapshot();
+  }
+
+  // ---- Crossfade ----
+
+  void _maybeStartCrossfade(Duration pos) {
+    if (_crossfadeSeconds <= 0 || _isCrossfading || !_isPlaying) return;
+    if (_duration <= Duration(seconds: _crossfadeSeconds + 2)) return;
+    if (_currentIndex >= _queueTracks.length - 1 &&
+        _repeatMode != RepeatMode.all) {
+      return;
+    }
+    final remaining = _duration - pos;
+    if (remaining <= Duration(seconds: _crossfadeSeconds) &&
+        remaining > const Duration(milliseconds: 500)) {
+      unawaited(_performCrossfade());
+    }
+  }
+
+  Future<void> _performCrossfade() async {
+    _isCrossfading = true;
+    final nextIndex = (_currentIndex + 1) % _queueTracks.length;
+    final nextTrack = _queueTracks[nextIndex];
+    try {
+      final media = await _resolveMediaForTrack(nextTrack);
+      if (media == null) {
+        _isCrossfading = false;
+        return;
+      }
+
+      _secondary ??= _createAudioOnlyPlayer();
+      final incoming = _secondary!;
+      final outgoing = _primary;
+      await incoming.setVolume(0);
+      await incoming.open(media.media, play: true);
+
+      const steps = 20;
+      final stepDelay = Duration(
+        milliseconds: ((_crossfadeSeconds * 1000) / steps).round(),
+      );
+      final targetVol = _isMuted ? 0.0 : _volume * 100.0;
+
+      for (var i = 1; i <= steps; i++) {
+        await Future<void>.delayed(stepDelay);
+        final gains = CrossfadeCurve.equalPower(i / steps);
+        await outgoing.setVolume(targetVol * gains.outgoing);
+        await incoming.setVolume(targetVol * gains.incoming);
+      }
+
+      await outgoing.stop();
+      // Swap active roles cleanly.
+      _primary = incoming;
+      _secondary = outgoing;
+      _currentIndex = nextIndex;
+      _activeQualityLabel = media.label;
+      _playingOffline = media.isOffline;
+      _currentTiers = media.tiers;
+      _bindPrimaryStreams();
+      _syncMediaItem();
+      unawaited(_db.recordHistory(nextTrack));
+    } catch (_) {
+      // Fallback safely to normal completion transition.
+    } finally {
+      _isCrossfading = false;
+      _emitSnapshot();
+    }
+  }
+
+  Future<({mk.Media media, String label, bool isOffline, StreamTiers? tiers})?>
+      _resolveMediaForTrack(Track track) async {
+    // Local file directly (FLAC / WAV / ALAC / DSD / MP3 / video audio)
+    if (track.source == MusicSource.local) {
+      final uri = Uri.parse(track.sourceUrl);
+      final path = uri.isScheme('file') ? uri.toFilePath() : track.sourceUrl;
+      final ext = path.contains('.') ? path.split('.').last.toUpperCase() : 'FILE';
+      return (
+        media: mk.Media(path),
+        label: 'Local • $ext',
+        isOffline: true,
+        tiers: null,
+      );
+    }
+
+    // Offline downloaded copy
+    final dl = await _db.getDownload(track.key);
+    if (dl != null && dl.status == DownloadStatus.completed) {
+      final path = _offlinePath(dl);
+      if (path != null) {
+        return (
+          media: mk.Media(path),
+          label: 'Offline • ${dl.format.toUpperCase()}',
+          isOffline: true,
+          tiers: null,
+        );
+      }
+    }
+
+    // Online stream resolution
+    final tiers = await _resolver.resolveStreamTiers(track);
+    final tier = _networkMonitor.currentTier == NetworkTier.slow
+        ? QualityTier.low
+        : QualityTier.high;
+    final info = tiers.forTier(tier);
+    final label = tier == QualityTier.low && tiers.hasMultipleTiers
+        ? 'Adaptive Low • ${info.label}'
+        : info.label;
+    return (
+      media: mk.Media(info.url.toString(), httpHeaders: info.headers),
+      label: label,
+      isOffline: false,
+      tiers: tiers,
+    );
+  }
+
+  Future<void> _loadAndPlayCurrent() async {
+    final track = currentTrack;
+    if (track == null) return;
+
+    _lastError = null;
+    _isSwitching = true;
+    _networkMonitor.notifySeekOrSwitch();
+    _downloadManager.setCurrentlyPlayingTrack(track.key);
+    _syncMediaItem();
+    _emitSnapshot();
+
+    try {
+      final resolved = await _resolveMediaForTrack(track);
+      if (resolved == null) throw StateError('Unable to resolve ${track.title}');
+      _playingOffline = resolved.isOffline;
+      _currentTiers = resolved.tiers;
+      _currentTier = _networkMonitor.currentTier == NetworkTier.slow
+          ? QualityTier.low
+          : QualityTier.high;
+      _activeQualityLabel = resolved.label;
+      await _primary.setVolume(_isMuted ? 0.0 : _volume * 100.0);
+      await _primary.open(resolved.media, play: true);
+      unawaited(_db.recordHistory(track));
+    } catch (e) {
+      final fallback = await _resolver.fallbackToSoundCloud(track);
+      if (fallback != null) {
+        final info = fallback.tiers.forTier(QualityTier.high);
+        _playingOffline = false;
+        _currentTiers = fallback.tiers;
+        _activeQualityLabel = 'SC Fallback • ${info.label}';
+        await _primary.open(
+          mk.Media(info.url.toString(), httpHeaders: info.headers),
+          play: true,
+        );
+        unawaited(_db.recordHistory(track));
+      } else {
+        _lastError = e.toString();
+        _activeQualityLabel = 'Unavailable';
+      }
+    } finally {
+      _isSwitching = false;
+      _emitSnapshot();
+      unawaited(_widgetService.update(
+        track: currentTrack,
+        isPlaying: _isPlaying,
+        qualityLabel: _activeQualityLabel,
+      ));
+    }
+  }
+
+  String? _offlinePath(DownloadItem dl) {
+    if (Platform.isAndroid && dl.mediaUri != null && dl.mediaUri!.isNotEmpty) {
+      return dl.mediaUri;
+    }
+    if (dl.filePath != null && dl.filePath!.isNotEmpty) {
+      if (File(dl.filePath!).existsSync()) return dl.filePath;
+    }
+    return null;
+  }
+
+  Future<void> _handleNetworkTierChange(NetworkTier netTier) async {
+    if (_playingOffline || _isSwitching || _isCrossfading) return;
+    final tiers = _currentTiers;
+    if (tiers == null || !tiers.hasMultipleTiers) return;
+
+    final desired =
+        netTier == NetworkTier.slow ? QualityTier.low : QualityTier.high;
+    if (desired == _currentTier) return;
+
+    final info = tiers.forTier(desired);
+    final pos = _position;
+    final wasPlaying = _isPlaying;
+
+    _isSwitching = true;
+    _networkMonitor.notifySeekOrSwitch();
+    try {
+      await _primary.open(
+        mk.Media(info.url.toString(), httpHeaders: info.headers),
+        play: wasPlaying,
+      );
+      await _primary.seek(pos);
+      _currentTier = desired;
+      _activeQualityLabel = desired == QualityTier.low
+          ? 'Adaptive Low • ${info.label}'
+          : info.label;
+    } catch (_) {
+    } finally {
+      _isSwitching = false;
+      _emitSnapshot();
+    }
+  }
+
+  Future<void> _onTrackCompleted() async {
+    if (_repeatMode == RepeatMode.one) {
+      await seek(Duration.zero);
+      await play();
+      return;
+    }
+    if (_shuffle && _queueTracks.length > 1) {
+      _currentIndex = (_currentIndex + 1 + DateTime.now().millisecond) %
+          _queueTracks.length;
+      await _loadAndPlayCurrent();
+      return;
+    }
+    if (_currentIndex < _queueTracks.length - 1) {
+      _currentIndex++;
+      await _loadAndPlayCurrent();
+    } else if (_repeatMode == RepeatMode.all && _queueTracks.isNotEmpty) {
+      _currentIndex = 0;
+      await _loadAndPlayCurrent();
+    }
+  }
+
+  // ---- BaseAudioHandler controls ----
+
+  @override
+  Future<void> play() => _primary.play();
+
+  @override
+  Future<void> pause() => _primary.pause();
+
+  @override
+  Future<void> stop() async {
+    await _primary.stop();
+    await _secondary?.stop();
+    _downloadManager.setCurrentlyPlayingTrack(null);
+    _emitSnapshot();
+  }
+
+  @override
+  Future<void> seek(Duration position) async {
+    _networkMonitor.notifySeekOrSwitch();
+    await _primary.seek(position);
+  }
+
+  @override
+  Future<void> skipToNext() async {
+    if (_queueTracks.isEmpty) return;
+    _currentIndex = (_currentIndex + 1) % _queueTracks.length;
+    await _loadAndPlayCurrent();
+  }
+
+  @override
+  Future<void> skipToPrevious() async {
+    if (_position > const Duration(seconds: 3)) {
+      await seek(Duration.zero);
+      return;
+    }
+    if (_queueTracks.isEmpty) return;
+    _currentIndex =
+        (_currentIndex - 1 + _queueTracks.length) % _queueTracks.length;
+    await _loadAndPlayCurrent();
+  }
+
+  // ---- Android Auto MediaBrowserService ----
+
+  @override
+  Future<List<MediaItem>> getChildren(
+    String parentMediaId, [
+    Map<String, dynamic>? options,
+  ]) async {
+    if (parentMediaId == AudioService.browsableRootId) {
+      return const [
+        MediaItem(id: _rootFavorites, title: 'Favorites', playable: false),
+        MediaItem(id: _rootPlaylists, title: 'Playlists', playable: false),
+        MediaItem(id: _rootDownloads, title: 'Downloads', playable: false),
+        MediaItem(id: _rootRecent, title: 'Recent', playable: false),
+      ];
+    }
+    if (parentMediaId == _rootFavorites) {
+      return (await _db.getFavorites()).map(_trackToMediaItem).toList();
+    }
+    if (parentMediaId == _rootDownloads) {
+      final dls = await _db.getAllDownloads();
+      return dls
+          .where((d) => d.status == DownloadStatus.completed)
+          .map((d) => _trackToMediaItem(d.track))
+          .toList();
+    }
+    if (parentMediaId == _rootRecent) {
+      return (await _db.getHistory()).map(_trackToMediaItem).toList();
+    }
+    if (parentMediaId == _rootPlaylists) {
+      final pls = await _db.getPlaylists();
+      return pls
+          .map((pl) => MediaItem(
+                id: 'playlist:${pl.id}',
+                title: pl.name,
+                playable: false,
+              ))
+          .toList();
+    }
+    if (parentMediaId.startsWith('playlist:')) {
+      final id = parentMediaId.substring('playlist:'.length);
+      return (await _db.getPlaylistTracks(id)).map(_trackToMediaItem).toList();
+    }
+    return const [];
+  }
+
+  @override
+  Future<void> playFromMediaId(
+    String mediaId, [
+    Map<String, dynamic>? extras,
+  ]) async {
+    final all = [
+      ...await _db.getFavorites(),
+      ...(await _db.getAllDownloads())
+          .where((d) => d.status == DownloadStatus.completed)
+          .map((d) => d.track),
+      ...await _db.getHistory(),
+    ];
+    final idx = all.indexWhere((t) => t.key == mediaId);
+    if (idx != -1) {
+      await playTracks([all[idx]]);
+    }
+  }
+
+  @override
+  Future<List<MediaItem>> search(
+    String query, [
+    Map<String, dynamic>? extras,
+  ]) async {
+    final bundle = await _resolver.search(query, limit: 12);
+    return bundle.tracks.map(_trackToMediaItem).toList();
+  }
+
+  @override
+  Future<void> playFromSearch(
+    String query, [
+    Map<String, dynamic>? extras,
+  ]) async {
+    final bundle = await _resolver.search(query, limit: 10);
+    if (bundle.tracks.isNotEmpty) {
+      await playTracks(bundle.tracks);
+    }
+  }
+
+  MediaItem _trackToMediaItem(Track t) => MediaItem(
+        id: t.key,
+        title: t.title,
+        artist: t.artist,
+        album: t.album ?? t.source.label,
+        duration: t.duration > Duration.zero ? t.duration : null,
+        artUri: t.artworkUrl != null && t.artworkUrl!.isNotEmpty
+            ? Uri.tryParse(t.artworkUrl!)
+            : null,
+      );
+
+  void _syncMediaItem() {
+    final t = currentTrack;
+    if (t == null) return;
+    mediaItem.add(
+      _trackToMediaItem(t).copyWith(
+        duration: _duration > Duration.zero
+            ? _duration
+            : (t.duration > Duration.zero ? t.duration : null),
+      ),
+    );
+  }
+
+  void _broadcastPlaybackState() {
+    playbackState.add(
+      playbackState.value.copyWith(
+        controls: [
+          MediaControl.skipToPrevious,
+          _isPlaying ? MediaControl.pause : MediaControl.play,
+          MediaControl.skipToNext,
+          MediaControl.stop,
+        ],
+        systemActions: const {
+          MediaAction.seek,
+          MediaAction.seekForward,
+          MediaAction.seekBackward,
+        },
+        androidCompactActionIndices: const [0, 1, 2],
+        processingState: _isBuffering
+            ? AudioProcessingState.buffering
+            : (_isPlaying
+                ? AudioProcessingState.ready
+                : AudioProcessingState.idle),
+        playing: _isPlaying,
+        updatePosition: _position,
+      ),
+    );
+  }
+
+  void _emitSnapshot() {
+    if (!_snapshotController.isClosed) _snapshotController.add(snapshot);
+  }
+
+  Future<void> dispose() async {
+    for (final s in _primarySubs) {
+      await s.cancel();
+    }
+    await _afSub?.cancel();
+    await _tierSub?.cancel();
+    await _snapshotController.close();
+    await _primary.dispose();
+    await _secondary?.dispose();
+  }
+}

@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/providers.dart';
-import '../theme.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/sona_backdrop.dart';
@@ -49,7 +48,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           Positioned(
             left: 0,
             right: 0,
-            bottom: 12,
+            bottom: 10,
             child: SafeArea(
               top: false,
               child: Column(
@@ -63,40 +62,42 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                           ? handler.pause
                           : handler.play,
                       onNext: handler.skipToNext,
+                      onPrevious: handler.skipToPrevious,
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 8),
                   ],
                   GlassSurface(
-                    margin: const EdgeInsets.symmetric(horizontal: 18),
-                    borderRadius: 32,
+                    margin: const EdgeInsets.symmetric(horizontal: 14),
+                    borderRadius: 10,
+                    showCarbonWeave: true,
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 6,
+                      horizontal: 6,
+                      vertical: 5,
                     ),
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.spaceAround,
                       children: [
                         _NavButton(
                           icon: Icons.search_rounded,
-                          label: 'Search',
+                          label: 'SEARCH',
                           selected: _tab == 0,
                           onTap: () => setState(() => _tab = 0),
                         ),
                         _NavButton(
                           icon: Icons.library_music_rounded,
-                          label: 'Library',
+                          label: 'LIBRARY',
                           selected: _tab == 1,
                           onTap: () => setState(() => _tab = 1),
                         ),
                         _NavButton(
                           icon: Icons.download_rounded,
-                          label: 'Downloads',
+                          label: 'OFFLINE',
                           selected: _tab == 2,
                           onTap: () => setState(() => _tab = 2),
                         ),
                         _NavButton(
-                          icon: Icons.settings_rounded,
-                          label: 'Settings',
+                          icon: Icons.tune_rounded,
+                          label: 'SETUP',
                           selected: _tab == 3,
                           onTap: () => setState(() => _tab = 3),
                         ),
@@ -128,32 +129,38 @@ class _NavButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final accent = Theme.of(context).colorScheme.primary;
     final color = selected
-        ? SonaTheme.accent
+        ? accent
         : Theme.of(context).textTheme.bodyMedium?.color;
     return InkWell(
-      borderRadius: BorderRadius.circular(24),
+      borderRadius: BorderRadius.circular(8),
       onTap: onTap,
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
+        duration: const Duration(milliseconds: 200),
         curve: Curves.easeOutCubic,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(24),
-          color: selected
-              ? SonaTheme.accent.withValues(alpha: 0.16)
-              : Colors.transparent,
+          borderRadius: BorderRadius.circular(8),
+          color: selected ? accent.withValues(alpha: 0.14) : Colors.transparent,
+          border: Border(
+            top: BorderSide(
+              color: selected ? accent : Colors.transparent,
+              width: 2.5,
+            ),
+          ),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 21, color: color),
+            Icon(icon, size: 20, color: color),
             const SizedBox(height: 2),
             Text(
               label,
               style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                fontSize: 9.5,
+                letterSpacing: 0.9,
+                fontWeight: selected ? FontWeight.w900 : FontWeight.w600,
                 color: color,
               ),
             ),

@@ -3,7 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/download_item.dart';
 import '../../state/providers.dart';
-import '../theme.dart';
+import '../widgets/f1_widgets.dart';
 
 class DownloadsScreen extends ConsumerWidget {
   const DownloadsScreen({super.key});
@@ -13,6 +13,7 @@ class DownloadsScreen extends ConsumerWidget {
     final items = ref.watch(downloadsProvider).value ?? const [];
     final dm = ref.watch(downloadManagerProvider);
     final handler = ref.watch(audioHandlerProvider);
+    final accent = Theme.of(context).colorScheme.primary;
 
     final active = items
         .where((i) => i.status != DownloadStatus.completed)
@@ -30,16 +31,13 @@ class DownloadsScreen extends ConsumerWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(18, 12, 18, 6),
-            child: Row(
-              children: [
-                Text('Downloads', style: Theme.of(context).textTheme.titleLarge),
-                const Spacer(),
-                Text(
-                  '${totalMb.toStringAsFixed(1)} MB offline',
-                  style: Theme.of(context).textTheme.bodyMedium,
-                ),
-              ],
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+            child: F1SectionHeader(
+              title: 'Offline Downloads',
+              trailing: F1TelemetryBadge(
+                label: '${totalMb.toStringAsFixed(1)} MB',
+                icon: Icons.sd_storage_outlined,
+              ),
             ),
           ),
           if (items.isEmpty)
@@ -59,37 +57,35 @@ class DownloadsScreen extends ConsumerWidget {
                   if (active.isNotEmpty) ...[
                     Padding(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 4,
+                        horizontal: 4,
+                        vertical: 6,
                       ),
-                      child: Text(
-                        'Queue (${active.length})',
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
+                      child: F1SectionHeader(title: 'Queue (${active.length})'),
                     ),
                     ...active.map((item) => Card(
-                          elevation: 0,
                           child: ListTile(
                             title: Text(
                               item.track.title,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.w700),
                             ),
                             subtitle: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
                                   item.status == DownloadStatus.failed
-                                      ? 'Failed: ${item.error ?? "error"}'
+                                      ? 'FAILED: ${item.error ?? "error"}'
                                       : '${item.status.name.toUpperCase()} • ${(item.progress * 100).round()}%',
                                 ),
                                 if (item.status == DownloadStatus.downloading)
                                   Padding(
-                                    padding: const EdgeInsets.only(top: 4),
-                                    child: LinearProgressIndicator(
-                                      value: item.progress > 0
-                                          ? item.progress
-                                          : null,
+                                    padding: const EdgeInsets.only(top: 6),
+                                    child: F1TelemetryProgressBar(
+                                      progress: item.progress,
+                                      segments: 20,
+                                      height: 3.5,
+                                      accentColor: accent,
                                     ),
                                   ),
                               ],
@@ -121,28 +117,27 @@ class DownloadsScreen extends ConsumerWidget {
                   if (completed.isNotEmpty) ...[
                     Padding(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 4,
+                        horizontal: 4,
+                        vertical: 6,
                       ),
-                      child: Text(
-                        'Offline (${completed.length})',
-                        style: Theme.of(context).textTheme.titleMedium,
+                      child: F1SectionHeader(
+                        title: 'Offline (${completed.length})',
                       ),
                     ),
                     ...completed.asMap().entries.map((entry) {
                       final item = entry.value;
                       final tracks = completed.map((e) => e.track).toList();
                       return Card(
-                        elevation: 0,
                         child: ListTile(
-                          leading: const Icon(
+                          leading: Icon(
                             Icons.offline_pin_rounded,
-                            color: SonaTheme.accent,
+                            color: accent,
                           ),
                           title: Text(
                             item.track.title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
                           ),
                           subtitle: Text(
                             '${item.format.toUpperCase()}'

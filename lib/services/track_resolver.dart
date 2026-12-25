@@ -139,24 +139,26 @@ class TrackResolver {
     return tiers;
   }
 
-  /// Attempts to find a matching playable track on SoundCloud when a YouTube
-  /// stream fails with HTTP 403.
-  Future<({Track track, StreamTiers tiers})?> fallbackToSoundCloud(
-    Track failedTrack,
-  ) async {
-    if (failedTrack.source != MusicSource.youtubeMusic) return null;
-    try {
-      final query = '${failedTrack.artist} ${failedTrack.title}'.trim();
-      final candidates = await soundCloud
-          .search(query, limit: 8)
-          .timeout(const Duration(seconds: 10));
-      final match = TrackMatcher.pickBest(failedTrack, candidates);
-      if (match == null) return null;
-      final tiers = await resolveStreamTiers(match.track, forceRefresh: true);
-      return (track: match.track, tiers: tiers);
-    } catch (_) {
-      return null;
-    }
+  /// Searches [targetSource] for manual source switching alternatives ranked
+  /// by [TrackMatcher] similarity.
+  Future<List<Track>> findAlternatives(
+    Track sourceTrack, {
+    required MusicSource targetSource,
+    int limit = 8,
+  }) async {
+    final query = '${sourceTrack.artist} ${sourceTrack.title}'.trim();
+    if (query.isEmpty) return const [];
+    final provider = _providerFor(targetSource);
+    final candidates = await provider
+        .search(query, limit: limit)
+        .timeout(const Duration(seconds: 10));
+    if (candidates.isEmpty) return const [];
+
+    final scored = candidates
+        .map((c) => (track: c, score: TrackMatcher.score(sourceTrack, c)))
+        .toList()
+      ..sort((a, b) => b.score.compareTo(a.score));
+    return scored.map((e) => e.track).toList();
   }
 
   void clearCache() => _cache.clear();

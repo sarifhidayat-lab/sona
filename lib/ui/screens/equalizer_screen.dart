@@ -3,7 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/eq_profile.dart';
 import '../../state/providers.dart';
-import '../theme.dart';
+import '../widgets/f1_widgets.dart';
 import '../widgets/glass_surface.dart';
 
 class EqualizerScreen extends ConsumerWidget {
@@ -15,17 +15,52 @@ class EqualizerScreen extends ConsumerWidget {
     );
   }
 
+  Future<void> _savePresetDialog(BuildContext context, WidgetRef ref) async {
+    final controller = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('SAVE CUSTOM EQ PRESET'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'Preset name (e.g. IEM Reference)'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (name != null && name.isNotEmpty) {
+      await ref.read(dspServiceProvider).saveCustomPreset(name);
+    }
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final dsp = ref.watch(dspServiceProvider);
     final dspState = ref.watch(dspStateProvider).value ?? dsp.state;
     final profile = dspState.activeProfile;
     final freqs = profile.frequencies;
+    final accent = Theme.of(context).colorScheme.primary;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Equalizer & DSP'),
+        title: const Text('EQUALIZER & DSP'),
         actions: [
+          IconButton(
+            tooltip: 'Save custom preset',
+            icon: const Icon(Icons.bookmark_add_outlined),
+            onPressed: () => _savePresetDialog(context, ref),
+          ),
           Switch(
             value: profile.enabled,
             onChanged: dsp.setEqEnabled,
@@ -38,17 +73,18 @@ class EqualizerScreen extends ConsumerWidget {
           // Per-device profile card
           if (dspState.activeDeviceKey != null)
             GlassSurface(
-              borderRadius: 20,
+              borderRadius: 10,
+              accentStripe: dspState.isDeviceLinked,
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-              margin: const EdgeInsets.only(bottom: 12),
+              margin: const EdgeInsets.only(bottom: 10),
               child: SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                secondary: const Icon(Icons.headphones_rounded),
+                secondary: Icon(Icons.headphones_rounded, color: accent),
                 title: Text(dspState.activeDeviceName ?? 'Connected device'),
                 subtitle: Text(
                   dspState.isDeviceLinked
-                      ? 'Using dedicated EQ profile for this device'
-                      : 'Using global preset (toggle to customize per device)',
+                      ? 'Dedicated EQ profile active for this device'
+                      : 'Using global preset (toggle to link per device)',
                 ),
                 value: dspState.isDeviceLinked,
                 onChanged: dsp.toggleLinkToCurrentDevice,
@@ -57,12 +93,12 @@ class EqualizerScreen extends ConsumerWidget {
 
           // Volume normalizer (ON by default)
           GlassSurface(
-            borderRadius: 20,
+            borderRadius: 10,
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
             margin: const EdgeInsets.only(bottom: 12),
             child: SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              secondary: const Icon(Icons.graphic_eq_rounded),
+              secondary: Icon(Icons.graphic_eq_rounded, color: accent),
               title: const Text('Volume Normalizer'),
               subtitle: const Text(
                 'Real-time loudness balancing with anti-clipping limiter',
@@ -92,20 +128,42 @@ class EqualizerScreen extends ConsumerWidget {
                   .map(
                     (preset) => Padding(
                       padding: const EdgeInsets.only(right: 8),
-                      child: ActionChip(
-                        label: Text(preset.name),
-                        onPressed: () => dsp.applyPreset(preset),
+                      child: F1TelemetryBadge(
+                        label: preset.name,
+                        active: profile.name == preset.name,
+                        onTap: () => dsp.applyPreset(preset),
                       ),
                     ),
                   )
                   .toList(),
             ),
           ),
+
+          // Custom user presets
+          if (dspState.customPresets.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            const F1SectionHeader(title: 'Custom Presets'),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: dspState.customPresets
+                  .map(
+                    (preset) => InputChip(
+                      label: Text(preset.name),
+                      onPressed: () => dsp.applyPreset(preset),
+                      onDeleted: () => dsp.deleteCustomPreset(preset.id),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ],
           const SizedBox(height: 14),
 
           // Preamp slider
           GlassSurface(
-            borderRadius: 20,
+            borderRadius: 10,
+            accentStripe: true,
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
             margin: const EdgeInsets.only(bottom: 14),
             child: Column(
@@ -114,11 +172,22 @@ class EqualizerScreen extends ConsumerWidget {
                 Row(
                   children: [
                     const Text(
-                      'Preamp',
-                      style: TextStyle(fontWeight: FontWeight.w600),
+                      'PREAMP GAIN',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.0,
+                        fontSize: 12,
+                      ),
                     ),
                     const Spacer(),
-                    Text('${profile.preampDb.toStringAsFixed(1)} dB'),
+                    Text(
+                      '${profile.preampDb >= 0 ? "+" : ""}${profile.preampDb.toStringAsFixed(1)} dB',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: accent,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
                   ],
                 ),
                 Slider(
@@ -131,12 +200,13 @@ class EqualizerScreen extends ConsumerWidget {
             ),
           ),
 
-          // Vertical faders
+          // Pit-Wall Telemetry Fader Bay
           GlassSurface(
-            borderRadius: 24,
+            borderRadius: 12,
+            showCarbonWeave: true,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 16),
             child: SizedBox(
-              height: 250,
+              height: 256,
               child: ListView.builder(
                 scrollDirection: Axis.horizontal,
                 itemCount: freqs.length,
@@ -149,7 +219,12 @@ class EqualizerScreen extends ConsumerWidget {
                       children: [
                         Text(
                           '${gain >= 0 ? "+" : ""}${gain.toStringAsFixed(0)}',
-                          style: const TextStyle(fontSize: 10.5),
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: gain.abs() >= 0.5 ? accent : null,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
                         ),
                         Expanded(
                           child: RotatedBox(
@@ -157,7 +232,7 @@ class EqualizerScreen extends ConsumerWidget {
                             child: Slider(
                               min: -12,
                               max: 12,
-                              activeColor: SonaTheme.accent,
+                              activeColor: accent,
                               value: gain.clamp(-12, 12),
                               onChanged: profile.enabled
                                   ? (v) => dsp.setBandGain(i, v)
@@ -169,7 +244,8 @@ class EqualizerScreen extends ConsumerWidget {
                           EqBands.formatFreq(freqs[i]),
                           style: const TextStyle(
                             fontSize: 10,
-                            fontWeight: FontWeight.w600,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: [FontFeature.tabularFigures()],
                           ),
                         ),
                       ],
@@ -180,12 +256,21 @@ class EqualizerScreen extends ConsumerWidget {
             ),
           ),
           const SizedBox(height: 12),
-          Center(
-            child: TextButton.icon(
-              onPressed: () => dsp.applyPreset(EqProfile.flat()),
-              icon: const Icon(Icons.refresh_rounded, size: 18),
-              label: const Text('Reset to Flat'),
-            ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              TextButton.icon(
+                onPressed: () => dsp.applyPreset(EqProfile.flat()),
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('RESET FLAT'),
+              ),
+              const SizedBox(width: 12),
+              FilledButton.tonalIcon(
+                onPressed: () => _savePresetDialog(context, ref),
+                icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+                label: const Text('SAVE PRESET'),
+              ),
+            ],
           ),
         ],
       ),

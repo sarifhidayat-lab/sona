@@ -8,6 +8,7 @@ class DspState {
     required this.activeProfile,
     required this.globalProfile,
     required this.linkedProfiles,
+    this.customPresets = const [],
     this.normalizerEnabled = true,
     this.activeDeviceKey,
     this.activeDeviceName,
@@ -16,6 +17,7 @@ class DspState {
   final EqProfile activeProfile;
   final EqProfile globalProfile;
   final Map<String, EqProfile> linkedProfiles;
+  final List<EqProfile> customPresets;
   final bool normalizerEnabled;
   final String? activeDeviceKey;
   final String? activeDeviceName;
@@ -27,9 +29,9 @@ class DspState {
       activeProfile.buildMpvAfChain(normalizerEnabled: normalizerEnabled);
 }
 
-/// Manages 10/15/29-band EQ profiles, per-device auto-switching, real-time
-/// volume normalizer (ON by default), and debounced `mpv` filter emission so
-/// dragging sliders never causes audible crackles.
+/// Manages 10/15/29-band EQ profiles, custom user presets, per-device
+/// auto-switching, real-time volume normalizer (ON by default), and debounced
+/// `mpv` filter emission so dragging sliders never causes audible crackles.
 class DspService {
   DspService(this._db);
 
@@ -42,6 +44,7 @@ class DspService {
   Timer? _debounce;
   EqProfile _globalProfile = EqProfile.flat();
   final Map<String, EqProfile> _linkedProfiles = {};
+  final List<EqProfile> _customPresets = [];
   bool _normalizerEnabled = true;
   String? _activeDeviceKey;
   String? _activeDeviceName;
@@ -61,6 +64,7 @@ class DspService {
         activeProfile: activeProfile,
         globalProfile: _globalProfile,
         linkedProfiles: Map.unmodifiable(_linkedProfiles),
+        customPresets: List.unmodifiable(_customPresets),
         normalizerEnabled: _normalizerEnabled,
         activeDeviceKey: _activeDeviceKey,
         activeDeviceName: _activeDeviceName,
@@ -72,14 +76,39 @@ class DspService {
 
     final profiles = await _db.getEqProfiles();
     _linkedProfiles.clear();
+    _customPresets.clear();
     for (final p in profiles) {
-      if (p.deviceKey != null && p.deviceKey!.isNotEmpty) {
+      if (p.isCustom) {
+        _customPresets.add(p);
+      } else if (p.deviceKey != null && p.deviceKey!.isNotEmpty) {
         _linkedProfiles[p.deviceKey!] = p;
       } else if (p.id == 'global_active') {
         _globalProfile = p;
       }
     }
     _emit(immediateFilter: true);
+  }
+
+  Future<void> saveCustomPreset(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return;
+    final preset = activeProfile.copyWith(
+      id: 'custom_${DateTime.now().microsecondsSinceEpoch}',
+      name: trimmed,
+      clearDeviceKey: true,
+      isCustom: true,
+      enabled: true,
+      updatedAt: DateTime.now(),
+    );
+    _customPresets.insert(0, preset);
+    await _db.upsertEqProfile(preset);
+    _emit(immediateFilter: false);
+  }
+
+  Future<void> deleteCustomPreset(String id) async {
+    _customPresets.removeWhere((p) => p.id == id);
+    await _db.deleteEqProfile(id);
+    _emit(immediateFilter: false);
   }
 
   /// Auto-loads a device-linked profile when available; otherwise inherits the

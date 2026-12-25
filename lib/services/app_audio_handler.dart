@@ -5,6 +5,7 @@ import 'package:audio_service/audio_service.dart';
 import 'package:media_kit/media_kit.dart' as mk;
 
 import '../core/crossfade_curve.dart';
+import '../core/shuffle_order.dart';
 import '../models/download_item.dart';
 import '../models/stream_info.dart';
 import '../models/track.dart';
@@ -15,7 +16,16 @@ import 'home_widget_service.dart';
 import 'network_quality_monitor.dart';
 import 'track_resolver.dart';
 
-enum RepeatMode { off, all, one }
+enum RepeatMode {
+  off,
+  all,
+  one;
+
+  static RepeatMode fromName(String? name) => RepeatMode.values.firstWhere(
+        (m) => m.name == name,
+        orElse: () => RepeatMode.off,
+      );
+}
 
 class PlaybackSnapshot {
   const PlaybackSnapshot({
@@ -33,6 +43,9 @@ class PlaybackSnapshot {
     this.isMuted = false,
     this.gaplessEnabled = true,
     this.crossfadeSeconds = 0,
+    this.playbackSpeed = 1.0,
+    this.sleepTimerRemaining,
+    this.sleepTimerEndOfTrack = false,
     this.error,
   });
 
@@ -50,7 +63,13 @@ class PlaybackSnapshot {
   final bool isMuted;
   final bool gaplessEnabled;
   final int crossfadeSeconds;
+  final double playbackSpeed;
+  final Duration? sleepTimerRemaining;
+  final bool sleepTimerEndOfTrack;
   final String? error;
+
+  bool get hasSleepTimer =>
+      sleepTimerRemaining != null || sleepTimerEndOfTrack;
 }
 
 /// Self-contained headless-safe audio handler powered by `media_kit` (`libmpv`
@@ -58,10 +77,11 @@ class PlaybackSnapshot {
 /// - Native playback for FLAC, WAV, ALAC, DSD (.dsf/.dff), MP3 & video audio
 /// - Real-time `af` DSP chain (10/15/29-band EQ + dynaudnorm + alimiter)
 /// - Gapless playback ON by default; lazy secondary player for equal-power
-///   0–12s crossfade (disposed when crossfade is set back to 0)
-/// - Quick Mute preserving exact prior volume
-/// - Android Auto `MediaBrowserService`, adaptive quality, YT 403 fallback,
-///   and Home Screen Widget sync
+///   0-12s crossfade (disposed when crossfade is set back to 0)
+/// - Fisher-Yates ShuffleOrder, Play Next, Queue Reordering, Session Restore
+/// - Playback Speed (0.5x-2.0x) and Sleep Timer with gentle fade-out
+/// - Explicit playback error reporting for manual source switching (no silent
+///   auto-fallback)
 class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   AppAudioHandler({
     required this._db,
@@ -100,6 +120,7 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Stream<PlaybackSnapshot> get snapshotStream => _snapshotController.stream;
 
   final List<Track> _queueTracks = [];
+  final ShuffleOrder _shuffleOrder = ShuffleOrder();
   int _currentIndex = -1;
   bool _shuffle = false;
   RepeatMode _repeatMode = RepeatMode.off;
@@ -110,6 +131,8 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   String? _lastError;
   bool _isSwitching = false;
   bool _isCrossfading = false;
+  bool _hasLoadedCurrentInPlayer = false;
+  Duration? _pendingRestorePosition;
 
   bool _isPlaying = false;
   bool _isBuffering = false;
@@ -120,6 +143,16 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   bool _isMuted = false;
   bool _gaplessEnabled = true;
   int _crossfadeSeconds = 0;
+  double _playbackSpeed = 1.0;
+
+  // Sleep timer state
+  Timer? _sleepTimer;
+  Duration? _sleepTimerRemaining;
+  bool _sleepTimerEndOfTrack = false;
+  double? _sleepFadeBaseVolume;
+
+  // Session save throttling
+  DateTime _lastSessionSaveAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   Track? get currentTrack =>
       (_currentIndex >= 0 && _currentIndex < _queueTracks.length)
@@ -143,6 +176,9 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         isMuted: _isMuted,
         gaplessEnabled: _gaplessEnabled,
         crossfadeSeconds: _crossfadeSeconds,
+        playbackSpeed: _playbackSpeed,
+        sleepTimerRemaining: _sleepTimerRemaining,
+        sleepTimerEndOfTrack: _sleepTimerEndOfTrack,
         error: _lastError,
       );
 
@@ -156,6 +192,7 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     );
     _applyAudioOnlyProps(player);
     unawaited(_applyAfChain(player, _dsp.state.afChain));
+    unawaited(player.setRate(_playbackSpeed));
     return player;
   }
 
@@ -163,7 +200,9 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final platform = player.platform;
     if (platform is mk.NativePlayer) {
       unawaited(platform.setProperty('vid', 'no'));
-      unawaited(platform.setProperty('gapless-audio', _gaplessEnabled ? 'yes' : 'no'));
+      unawaited(
+        platform.setProperty('gapless-audio', _gaplessEnabled ? 'yes' : 'no'),
+      );
     }
   }
 
@@ -181,8 +220,53 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _gaplessEnabled = gapless == null ? true : gapless == '1';
     final cf = await _db.getSetting('crossfade_sec');
     _crossfadeSeconds = int.tryParse(cf ?? '0')?.clamp(0, 12) ?? 0;
+    final speed = await _db.getSetting('playback_speed');
+    _playbackSpeed = (double.tryParse(speed ?? '1.0') ?? 1.0).clamp(0.5, 2.0);
     _applyAudioOnlyProps(_primary);
+    await _primary.setRate(_playbackSpeed);
+    await restoreSession();
     _emitSnapshot();
+  }
+
+  /// Restores the last persisted queue, track, and position paused so the
+  /// user can resume immediately on launch.
+  Future<void> restoreSession() async {
+    if (_queueTracks.isNotEmpty) return;
+    final saved = await _db.loadPlaybackSession();
+    if (saved == null || saved.queue.isEmpty) return;
+
+    _queueTracks
+      ..clear()
+      ..addAll(saved.queue);
+    _currentIndex = saved.currentIndex.clamp(0, _queueTracks.length - 1);
+    _shuffle = saved.shuffle;
+    _repeatMode = RepeatMode.fromName(saved.repeatMode);
+    _position = saved.position;
+    _pendingRestorePosition = saved.position;
+    _hasLoadedCurrentInPlayer = false;
+    if (_shuffle) {
+      _shuffleOrder.rebuild(_queueTracks.length, currentIndex: _currentIndex);
+    }
+    queue.add(_queueTracks.map(_trackToMediaItem).toList());
+    _syncMediaItem();
+    _emitSnapshot();
+  }
+
+  void _persistSession({bool force = false}) {
+    final now = DateTime.now();
+    if (!force && now.difference(_lastSessionSaveAt) < const Duration(seconds: 10)) {
+      return;
+    }
+    _lastSessionSaveAt = now;
+    unawaited(
+      _db.savePlaybackSession(
+        queue: List<Track>.from(_queueTracks),
+        currentIndex: _currentIndex,
+        position: _position,
+        shuffle: _shuffle,
+        repeatMode: _repeatMode.name,
+      ),
+    );
   }
 
   void _bindPrimaryStreams() {
@@ -193,6 +277,7 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
     _primarySubs.add(_primary.stream.playing.listen((playing) {
       _isPlaying = playing;
+      if (!playing) _persistSession(force: true);
       _broadcastPlaybackState();
       _emitSnapshot();
       unawaited(_widgetService.update(
@@ -214,6 +299,7 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _primarySubs.add(_primary.stream.position.listen((pos) {
       _position = pos;
       _maybeStartCrossfade(pos);
+      if (_isPlaying) _persistSession();
       _broadcastPlaybackState();
       _emitSnapshot();
     }));
@@ -228,6 +314,16 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       if (completed && !_isCrossfading) {
         unawaited(_onTrackCompleted());
       }
+    }));
+
+    // Capture playback-time errors (e.g. YouTube HTTP 403) so the UI can offer
+    // Retry or manual Switch Source instead of failing silently.
+    _primarySubs.add(_primary.stream.error.listen((err) {
+      final msg = err.trim();
+      if (msg.isEmpty) return;
+      _lastError = msg;
+      _isBuffering = false;
+      _emitSnapshot();
     }));
 
     _afSub ??= _dsp.afChainStream.listen((af) {
@@ -279,6 +375,15 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _emitSnapshot();
   }
 
+  Future<void> setPlaybackSpeed(double speed) async {
+    final clamped = speed.clamp(0.5, 2.0).toDouble();
+    _playbackSpeed = clamped;
+    await _db.setSetting('playback_speed', clamped.toStringAsFixed(2));
+    await _primary.setRate(clamped);
+    await _secondary?.setRate(clamped);
+    _emitSnapshot();
+  }
+
   Future<void> setVolume(double volume) async {
     _volume = volume.clamp(0.0, 1.0);
     if (_volume > 0) _isMuted = false;
@@ -300,57 +405,230 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _emitSnapshot();
   }
 
+  // ---- Sleep Timer ----
+
+  void setSleepTimer(Duration? duration, {bool endOfTrack = false}) {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _restoreSleepFadeVolumeIfNeeded();
+
+    if (endOfTrack) {
+      _sleepTimerEndOfTrack = true;
+      _sleepTimerRemaining = null;
+      _emitSnapshot();
+      return;
+    }
+
+    _sleepTimerEndOfTrack = false;
+    if (duration == null || duration <= Duration.zero) {
+      _sleepTimerRemaining = null;
+      _emitSnapshot();
+      return;
+    }
+
+    _sleepTimerRemaining = duration;
+    _sleepFadeBaseVolume = null;
+    _sleepTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      final rem = _sleepTimerRemaining;
+      if (rem == null) {
+        cancelSleepTimer();
+        return;
+      }
+      final next = rem - const Duration(seconds: 1);
+      if (next <= Duration.zero) {
+        _sleepTimer?.cancel();
+        _sleepTimer = null;
+        _sleepTimerRemaining = null;
+        unawaited(_finishSleepTimer());
+        return;
+      }
+      _sleepTimerRemaining = next;
+
+      // Gentle 10-second fade-out before pausing.
+      if (next.inSeconds <= 10 && !_isMuted && _isPlaying) {
+        _sleepFadeBaseVolume ??= _volume;
+        final t = (10 - next.inSeconds) / 10.0;
+        final gains = CrossfadeCurve.equalPower(t);
+        unawaited(_primary.setVolume(_sleepFadeBaseVolume! * gains.outgoing * 100.0));
+      }
+      _emitSnapshot();
+    });
+    _emitSnapshot();
+  }
+
+  void cancelSleepTimer() {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepTimerRemaining = null;
+    _sleepTimerEndOfTrack = false;
+    _restoreSleepFadeVolumeIfNeeded();
+    _emitSnapshot();
+  }
+
+  void _restoreSleepFadeVolumeIfNeeded() {
+    if (_sleepFadeBaseVolume != null) {
+      final base = _sleepFadeBaseVolume!;
+      _sleepFadeBaseVolume = null;
+      if (!_isMuted) {
+        unawaited(_primary.setVolume(base * 100.0));
+      }
+    }
+  }
+
+  Future<void> _finishSleepTimer() async {
+    await pause();
+    _restoreSleepFadeVolumeIfNeeded();
+    _emitSnapshot();
+  }
+
   // ---- Queue Management ----
 
-  Future<void> playTracks(List<Track> tracks, {int startIndex = 0}) async {
+  Future<void> playTracks(
+    List<Track> tracks, {
+    int startIndex = 0,
+    bool? shuffle,
+  }) async {
     if (tracks.isEmpty) return;
     _queueTracks
       ..clear()
       ..addAll(tracks);
+    if (shuffle != null) _shuffle = shuffle;
     _currentIndex = startIndex.clamp(0, _queueTracks.length - 1);
+    if (_shuffle) {
+      _shuffleOrder.rebuild(_queueTracks.length, currentIndex: _currentIndex);
+    } else {
+      _shuffleOrder.clear();
+    }
     queue.add(_queueTracks.map(_trackToMediaItem).toList());
+    _persistSession(force: true);
     await _loadAndPlayCurrent();
   }
 
   Future<void> enqueueTrack(Track track) async {
     _queueTracks.add(track);
+    if (_shuffle) {
+      _shuffleOrder.onInsert(_queueTracks.length - 1, playNext: false);
+    }
     queue.add(_queueTracks.map(_trackToMediaItem).toList());
     if (_currentIndex == -1) {
       _currentIndex = 0;
+      _persistSession(force: true);
+      await _loadAndPlayCurrent();
+    } else {
+      _persistSession(force: true);
+      _emitSnapshot();
+    }
+  }
+
+  /// Inserts [track] immediately after the currently playing track.
+  Future<void> playNext(Track track) async {
+    if (_queueTracks.isEmpty || _currentIndex == -1) {
+      await playTracks([track]);
+      return;
+    }
+    final insertIndex = (_currentIndex + 1).clamp(0, _queueTracks.length);
+    _queueTracks.insert(insertIndex, track);
+    if (_shuffle) {
+      _shuffleOrder.onInsert(insertIndex, playNext: true);
+    }
+    queue.add(_queueTracks.map(_trackToMediaItem).toList());
+    _persistSession(force: true);
+    _emitSnapshot();
+  }
+
+  /// Reorders the queue from [oldIndex] to [newIndex] (Flutter ReorderableListView
+  /// semantics: if `newIndex > oldIndex`, `newIndex` is adjusted by `-1`).
+  void reorderQueue(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= _queueTracks.length) return;
+    var target = newIndex;
+    if (target > oldIndex) target--;
+    target = target.clamp(0, _queueTracks.length - 1);
+    if (oldIndex == target) return;
+
+    final moved = _queueTracks.removeAt(oldIndex);
+    _queueTracks.insert(target, moved);
+
+    if (_currentIndex == oldIndex) {
+      _currentIndex = target;
+    } else if (oldIndex < _currentIndex && target >= _currentIndex) {
+      _currentIndex--;
+    } else if (oldIndex > _currentIndex && target <= _currentIndex) {
+      _currentIndex++;
+    }
+
+    if (_shuffle) {
+      _shuffleOrder.onMove(oldIndex, target);
+    }
+    queue.add(_queueTracks.map(_trackToMediaItem).toList());
+    _persistSession(force: true);
+    _emitSnapshot();
+  }
+
+  /// Manually swaps a track in the queue (e.g. YouTube Music <-> SoundCloud)
+  /// without disturbing queue order.
+  Future<void> replaceTrackAt(
+    int index,
+    Track replacement, {
+    bool playIfCurrent = true,
+  }) async {
+    if (index < 0 || index >= _queueTracks.length) return;
+    _queueTracks[index] = replacement;
+    queue.add(_queueTracks.map(_trackToMediaItem).toList());
+    _persistSession(force: true);
+    if (index == _currentIndex && playIfCurrent) {
       await _loadAndPlayCurrent();
     } else {
       _emitSnapshot();
     }
   }
 
+  Future<void> retryCurrent() => _loadAndPlayCurrent();
+
   Future<void> removeFromQueue(int index) async {
     if (index < 0 || index >= _queueTracks.length) return;
     _queueTracks.removeAt(index);
+    if (_shuffle) {
+      _shuffleOrder.onRemove(index);
+    }
     queue.add(_queueTracks.map(_trackToMediaItem).toList());
     if (_queueTracks.isEmpty) {
       _currentIndex = -1;
+      _persistSession(force: true);
       await stop();
       return;
     }
     if (index < _currentIndex) {
       _currentIndex--;
+      _persistSession(force: true);
+      _emitSnapshot();
     } else if (index == _currentIndex) {
       _currentIndex = _currentIndex.clamp(0, _queueTracks.length - 1);
+      _persistSession(force: true);
       await _loadAndPlayCurrent();
     } else {
+      _persistSession(force: true);
       _emitSnapshot();
     }
   }
 
   void clearQueue() {
     _queueTracks.clear();
+    _shuffleOrder.clear();
     _currentIndex = -1;
+    _hasLoadedCurrentInPlayer = false;
     queue.add(const []);
+    _persistSession(force: true);
     unawaited(stop());
   }
 
   void toggleShuffle() {
     _shuffle = !_shuffle;
+    if (_shuffle) {
+      _shuffleOrder.rebuild(_queueTracks.length, currentIndex: _currentIndex);
+    } else {
+      _shuffleOrder.clear();
+    }
+    _persistSession(force: true);
     _emitSnapshot();
   }
 
@@ -360,18 +638,44 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       RepeatMode.all => RepeatMode.one,
       RepeatMode.one => RepeatMode.off,
     };
+    _persistSession(force: true);
     _emitSnapshot();
+  }
+
+  int? _peekNextIndex({bool wrap = false}) {
+    if (_queueTracks.isEmpty) return null;
+    if (_shuffle) {
+      if (_shuffleOrder.isEmpty) {
+        _shuffleOrder.rebuild(_queueTracks.length, currentIndex: _currentIndex);
+      }
+      return _shuffleOrder.peekNext(wrap: wrap);
+    }
+    if (_currentIndex + 1 < _queueTracks.length) return _currentIndex + 1;
+    if (wrap) return 0;
+    return null;
+  }
+
+  int? _advanceIndex({bool wrap = false}) {
+    if (_queueTracks.isEmpty) return null;
+    if (_shuffle) {
+      if (_shuffleOrder.isEmpty) {
+        _shuffleOrder.rebuild(_queueTracks.length, currentIndex: _currentIndex);
+      }
+      return _shuffleOrder.moveNext(wrap: wrap);
+    }
+    if (_currentIndex + 1 < _queueTracks.length) return _currentIndex + 1;
+    if (wrap) return 0;
+    return null;
   }
 
   // ---- Crossfade ----
 
   void _maybeStartCrossfade(Duration pos) {
     if (_crossfadeSeconds <= 0 || _isCrossfading || !_isPlaying) return;
+    if (_sleepTimerEndOfTrack || _repeatMode == RepeatMode.one) return;
     if (_duration <= Duration(seconds: _crossfadeSeconds + 2)) return;
-    if (_currentIndex >= _queueTracks.length - 1 &&
-        _repeatMode != RepeatMode.all) {
-      return;
-    }
+    final nextIdx = _peekNextIndex(wrap: _repeatMode == RepeatMode.all);
+    if (nextIdx == null) return;
     final remaining = _duration - pos;
     if (remaining <= Duration(seconds: _crossfadeSeconds) &&
         remaining > const Duration(milliseconds: 500)) {
@@ -381,7 +685,11 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   Future<void> _performCrossfade() async {
     _isCrossfading = true;
-    final nextIndex = (_currentIndex + 1) % _queueTracks.length;
+    final nextIndex = _advanceIndex(wrap: _repeatMode == RepeatMode.all);
+    if (nextIndex == null) {
+      _isCrossfading = false;
+      return;
+    }
     final nextTrack = _queueTracks[nextIndex];
     try {
       final media = await _resolveMediaForTrack(nextTrack);
@@ -393,6 +701,7 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _secondary ??= _createAudioOnlyPlayer();
       final incoming = _secondary!;
       final outgoing = _primary;
+      await incoming.setRate(_playbackSpeed);
       await incoming.setVolume(0);
       await incoming.open(media.media, play: true);
 
@@ -417,11 +726,13 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _activeQualityLabel = media.label;
       _playingOffline = media.isOffline;
       _currentTiers = media.tiers;
+      _hasLoadedCurrentInPlayer = true;
       _bindPrimaryStreams();
       _syncMediaItem();
+      _persistSession(force: true);
       unawaited(_db.recordHistory(nextTrack));
     } catch (_) {
-      // Fallback safely to normal completion transition.
+      // Fall back to normal completion transition.
     } finally {
       _isCrossfading = false;
       _emitSnapshot();
@@ -474,12 +785,14 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     );
   }
 
-  Future<void> _loadAndPlayCurrent() async {
+  Future<void> _loadAndPlayCurrent({Duration? seekTo}) async {
     final track = currentTrack;
     if (track == null) return;
 
     _lastError = null;
     _isSwitching = true;
+    _hasLoadedCurrentInPlayer = true;
+    _pendingRestorePosition = null;
     _networkMonitor.notifySeekOrSwitch();
     _downloadManager.setCurrentlyPlayingTrack(track.key);
     _syncMediaItem();
@@ -487,7 +800,9 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
     try {
       final resolved = await _resolveMediaForTrack(track);
-      if (resolved == null) throw StateError('Unable to resolve ${track.title}');
+      if (resolved == null) {
+        throw StateError('Unable to resolve ${track.title}');
+      }
       _playingOffline = resolved.isOffline;
       _currentTiers = resolved.tiers;
       _currentTier = _networkMonitor.currentTier == NetworkTier.slow
@@ -495,24 +810,18 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           : QualityTier.high;
       _activeQualityLabel = resolved.label;
       await _primary.setVolume(_isMuted ? 0.0 : _volume * 100.0);
+      await _primary.setRate(_playbackSpeed);
       await _primary.open(resolved.media, play: true);
+      if (seekTo != null && seekTo > Duration.zero) {
+        await _primary.seek(seekTo);
+      }
+      _persistSession(force: true);
       unawaited(_db.recordHistory(track));
     } catch (e) {
-      final fallback = await _resolver.fallbackToSoundCloud(track);
-      if (fallback != null) {
-        final info = fallback.tiers.forTier(QualityTier.high);
-        _playingOffline = false;
-        _currentTiers = fallback.tiers;
-        _activeQualityLabel = 'SC Fallback • ${info.label}';
-        await _primary.open(
-          mk.Media(info.url.toString(), httpHeaders: info.headers),
-          play: true,
-        );
-        unawaited(_db.recordHistory(track));
-      } else {
-        _lastError = e.toString();
-        _activeQualityLabel = 'Unavailable';
-      }
+      // No automatic SoundCloud fallback: surface the error cleanly so the user
+      // can tap Retry or manually Switch Source.
+      _lastError = e.toString();
+      _activeQualityLabel = 'Unavailable';
     } finally {
       _isSwitching = false;
       _emitSnapshot();
@@ -555,6 +864,7 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         play: wasPlaying,
       );
       await _primary.seek(pos);
+      await _primary.setRate(_playbackSpeed);
       _currentTier = desired;
       _activeQualityLabel = desired == QualityTier.low
           ? 'Adaptive Low • ${info.label}'
@@ -567,22 +877,20 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   Future<void> _onTrackCompleted() async {
+    if (_sleepTimerEndOfTrack) {
+      _sleepTimerEndOfTrack = false;
+      await pause();
+      _emitSnapshot();
+      return;
+    }
     if (_repeatMode == RepeatMode.one) {
       await seek(Duration.zero);
       await play();
       return;
     }
-    if (_shuffle && _queueTracks.length > 1) {
-      _currentIndex = (_currentIndex + 1 + DateTime.now().millisecond) %
-          _queueTracks.length;
-      await _loadAndPlayCurrent();
-      return;
-    }
-    if (_currentIndex < _queueTracks.length - 1) {
-      _currentIndex++;
-      await _loadAndPlayCurrent();
-    } else if (_repeatMode == RepeatMode.all && _queueTracks.isNotEmpty) {
-      _currentIndex = 0;
+    final next = _advanceIndex(wrap: _repeatMode == RepeatMode.all);
+    if (next != null) {
+      _currentIndex = next;
       await _loadAndPlayCurrent();
     }
   }
@@ -590,10 +898,19 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   // ---- BaseAudioHandler controls ----
 
   @override
-  Future<void> play() => _primary.play();
+  Future<void> play() async {
+    if (!_hasLoadedCurrentInPlayer && currentTrack != null) {
+      await _loadAndPlayCurrent(seekTo: _pendingRestorePosition);
+      return;
+    }
+    await _primary.play();
+  }
 
   @override
-  Future<void> pause() => _primary.pause();
+  Future<void> pause() async {
+    _persistSession(force: true);
+    await _primary.pause();
+  }
 
   @override
   Future<void> stop() async {
@@ -606,13 +923,21 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   @override
   Future<void> seek(Duration position) async {
     _networkMonitor.notifySeekOrSwitch();
+    _position = position;
+    if (!_hasLoadedCurrentInPlayer && currentTrack != null) {
+      _pendingRestorePosition = position;
+      _emitSnapshot();
+      return;
+    }
     await _primary.seek(position);
   }
 
   @override
   Future<void> skipToNext() async {
     if (_queueTracks.isEmpty) return;
-    _currentIndex = (_currentIndex + 1) % _queueTracks.length;
+    final next = _advanceIndex(wrap: true);
+    if (next == null) return;
+    _currentIndex = next;
     await _loadAndPlayCurrent();
   }
 
@@ -623,6 +948,14 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       return;
     }
     if (_queueTracks.isEmpty) return;
+    if (_shuffle) {
+      final prev = _shuffleOrder.movePrevious(wrap: true);
+      if (prev != null) {
+        _currentIndex = prev;
+        await _loadAndPlayCurrent();
+      }
+      return;
+    }
     _currentIndex =
         (_currentIndex - 1 + _queueTracks.length) % _queueTracks.length;
     await _loadAndPlayCurrent();
@@ -765,6 +1098,7 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   Future<void> dispose() async {
+    _sleepTimer?.cancel();
     for (final s in _primarySubs) {
       await s.cancel();
     }

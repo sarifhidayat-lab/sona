@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/appearance_config.dart';
 import '../models/download_item.dart';
+import '../models/lyrics.dart';
 import '../models/playlist.dart';
 import '../models/track.dart';
 import '../providers/local_media_provider.dart';
@@ -12,6 +13,7 @@ import '../services/backup_service.dart';
 import '../services/database_service.dart';
 import '../services/download_manager.dart';
 import '../services/dsp_service.dart';
+import '../services/lyrics_service.dart';
 import '../services/network_quality_monitor.dart';
 import '../services/track_resolver.dart';
 
@@ -51,6 +53,15 @@ final backupServiceProvider = Provider<BackupService>(
   (ref) => BackupService(ref.watch(databaseServiceProvider)),
 );
 
+final lyricsServiceProvider = Provider<LyricsService>(
+  (ref) => LyricsService(ref.watch(databaseServiceProvider)),
+);
+
+final trackLyricsProvider =
+    FutureProvider.family<TrackLyrics?, Track>((ref, track) async {
+  return ref.watch(lyricsServiceProvider).getLyrics(track);
+});
+
 final playbackSnapshotProvider = StreamProvider<PlaybackSnapshot>((ref) async* {
   final handler = ref.watch(audioHandlerProvider);
   yield handler.snapshot;
@@ -85,14 +96,30 @@ final favoritesProvider = FutureProvider<List<Track>>((ref) async {
   return ref.watch(databaseServiceProvider).getFavorites();
 });
 
+final favoriteKeysProvider = Provider<Set<String>>((ref) {
+  final favs = ref.watch(favoritesProvider).value ?? const [];
+  return favs.map((t) => t.key).toSet();
+});
+
 final playlistsProvider = FutureProvider<List<UserPlaylist>>((ref) async {
   ref.watch(_dbChangesProvider);
   return ref.watch(databaseServiceProvider).getPlaylists();
 });
 
+final playlistTracksProvider =
+    FutureProvider.family<List<Track>, String>((ref, playlistId) async {
+  ref.watch(_dbChangesProvider);
+  return ref.watch(databaseServiceProvider).getPlaylistTracks(playlistId);
+});
+
 final historyProvider = FutureProvider<List<Track>>((ref) async {
   ref.watch(_dbChangesProvider);
   return ref.watch(databaseServiceProvider).getHistory();
+});
+
+final searchHistoryProvider = FutureProvider<List<String>>((ref) async {
+  ref.watch(_dbChangesProvider);
+  return ref.watch(databaseServiceProvider).getSearchHistory();
 });
 
 final networkTierProvider = StreamProvider<NetworkTier>((ref) async* {
@@ -101,13 +128,15 @@ final networkTierProvider = StreamProvider<NetworkTier>((ref) async* {
   yield* monitor.tierStream;
 });
 
-// Appearance (Theme Mode + AMOLED + Accent + Background)
+// Appearance (Theme Mode + AMOLED + F1 Livery Accent + Background)
 class AppearanceNotifier extends Notifier<AppearanceConfig> {
   @override
   AppearanceConfig build() {
     Future.microtask(_load);
     return const AppearanceConfig();
   }
+
+  Future<void> reload() => _load();
 
   Future<void> _load() async {
     final db = ref.read(databaseServiceProvider);
@@ -120,7 +149,7 @@ class AppearanceNotifier extends Notifier<AppearanceConfig> {
 
     state = AppearanceConfig(
       themeMode: SonaThemeMode.fromName(mode),
-      accentHex: int.tryParse(accent ?? '') ?? 0xFF4F8CFF,
+      accentHex: int.tryParse(accent ?? '') ?? 0xFFE10600,
       backgroundMode: SonaBackgroundMode.fromName(bg),
       customImagePath: path,
       blurSigma: double.tryParse(blur ?? '') ?? 36,

@@ -43,6 +43,7 @@ class EqProfile {
     this.preampDb = 0.0,
     required this.gainsDb,
     this.enabled = true,
+    this.isCustom = false,
     required this.updatedAt,
   });
 
@@ -57,6 +58,7 @@ class EqProfile {
   final double preampDb;
   final List<double> gainsDb;
   final bool enabled;
+  final bool isCustom;
   final DateTime updatedAt;
 
   List<int> get frequencies => EqBands.frequenciesFor(bandCount);
@@ -184,6 +186,7 @@ class EqProfile {
         'preamp_db': preampDb,
         'gains_json': jsonEncode(gainsDb),
         'enabled': enabled ? 1 : 0,
+        'is_custom': isCustom ? 1 : 0,
         'updated_at': updatedAt.millisecondsSinceEpoch,
       };
 
@@ -199,8 +202,40 @@ class EqProfile {
       preampDb: ((map['preamp_db'] as num?) ?? 0).toDouble(),
       gainsDb: rawGains,
       enabled: ((map['enabled'] as int?) ?? 1) == 1,
+      isCustom: ((map['is_custom'] as int?) ?? 0) == 1,
       updatedAt: DateTime.fromMillisecondsSinceEpoch(
         (map['updated_at'] as int?) ?? 0,
+      ),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'deviceKey': deviceKey,
+        'bandCount': bandCount,
+        'preampDb': preampDb,
+        'gainsDb': gainsDb,
+        'enabled': enabled,
+        'isCustom': isCustom,
+        'updatedAt': updatedAt.millisecondsSinceEpoch,
+      };
+
+  factory EqProfile.fromJson(Map<String, dynamic> json) {
+    final rawGains = ((json['gainsDb'] as List<dynamic>?) ?? const [])
+        .map((e) => (e as num).toDouble())
+        .toList();
+    return EqProfile(
+      id: json['id'] as String,
+      name: json['name'] as String,
+      deviceKey: json['deviceKey'] as String?,
+      bandCount: (json['bandCount'] as int?) ?? rawGains.length,
+      preampDb: ((json['preampDb'] as num?) ?? 0).toDouble(),
+      gainsDb: rawGains,
+      enabled: (json['enabled'] as bool?) ?? true,
+      isCustom: (json['isCustom'] as bool?) ?? false,
+      updatedAt: DateTime.fromMillisecondsSinceEpoch(
+        (json['updatedAt'] as int?) ?? 0,
       ),
     );
   }
@@ -214,6 +249,7 @@ class EqProfile {
     double? preampDb,
     List<double>? gainsDb,
     bool? enabled,
+    bool? isCustom,
     DateTime? updatedAt,
   }) =>
       EqProfile(
@@ -224,6 +260,7 @@ class EqProfile {
         preampDb: preampDb ?? this.preampDb,
         gainsDb: gainsDb ?? this.gainsDb,
         enabled: enabled ?? this.enabled,
+        isCustom: isCustom ?? this.isCustom,
         updatedAt: updatedAt ?? this.updatedAt,
       );
 }

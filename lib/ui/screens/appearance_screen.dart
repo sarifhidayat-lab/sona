@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../../models/appearance_config.dart';
 import '../../state/providers.dart';
+import '../widgets/f1_widgets.dart';
 import '../widgets/glass_surface.dart';
 
 class AppearanceScreen extends ConsumerWidget {
@@ -46,52 +47,86 @@ class AppearanceScreen extends ConsumerWidget {
     final notifier = ref.read(appearanceProvider.notifier);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Theme & Background')),
+      appBar: AppBar(title: const Text('LIVERY & COCKPIT THEME')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(14, 10, 14, 32),
         children: [
-          Text('Theme Mode', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
+          const F1SectionHeader(title: 'Cockpit Mode'),
+          const SizedBox(height: 10),
           SegmentedButton<SonaThemeMode>(
             segments: const [
               ButtonSegment(value: SonaThemeMode.system, label: Text('System')),
               ButtonSegment(value: SonaThemeMode.light, label: Text('Light')),
-              ButtonSegment(value: SonaThemeMode.dark, label: Text('Dark')),
+              ButtonSegment(value: SonaThemeMode.dark, label: Text('Tarmac')),
               ButtonSegment(value: SonaThemeMode.amoled, label: Text('AMOLED')),
             ],
             selected: {config.themeMode},
             onSelectionChanged: (s) =>
                 notifier.update(config.copyWith(themeMode: s.first)),
           ),
-          const SizedBox(height: 18),
-          Text('Accent Color', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 20),
+          const F1SectionHeader(title: 'Constructor Livery Accent'),
           const SizedBox(height: 10),
           Wrap(
-            spacing: 12,
+            spacing: 10,
+            runSpacing: 10,
             children: AppearanceConfig.accentPresets.map((hex) {
               final selected = config.accentHex == hex;
-              return GestureDetector(
+              final label = AppearanceConfig.accentLabels[hex] ?? 'Livery';
+              return InkWell(
+                borderRadius: BorderRadius.circular(8),
                 onTap: () => notifier.update(config.copyWith(accentHex: hex)),
-                child: Container(
-                  width: 38,
-                  height: 38,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
                   decoration: BoxDecoration(
-                    color: Color(hex),
-                    shape: BoxShape.circle,
-                    border: selected
-                        ? Border.all(
-                            color: Theme.of(context).colorScheme.onSurface,
-                            width: 3,
-                          )
-                        : null,
+                    borderRadius: BorderRadius.circular(8),
+                    color: selected
+                        ? Color(hex).withValues(alpha: 0.20)
+                        : Colors.transparent,
+                    border: Border.all(
+                      color: selected
+                          ? Color(hex)
+                          : Theme.of(context)
+                              .colorScheme
+                              .onSurface
+                              .withValues(alpha: 0.16),
+                      width: selected ? 1.8 : 1.0,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 14,
+                        height: 14,
+                        decoration: BoxDecoration(
+                          color: Color(hex),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                      Text(
+                        label.toUpperCase(),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight:
+                              selected ? FontWeight.w800 : FontWeight.w600,
+                          letterSpacing: 0.6,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               );
             }).toList(),
           ),
           const SizedBox(height: 20),
-          Text('Background', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
+          const F1SectionHeader(title: 'Backdrop Surface'),
+          const SizedBox(height: 10),
           SegmentedButton<SonaBackgroundMode>(
             segments: const [
               ButtonSegment(
@@ -100,11 +135,11 @@ class AppearanceScreen extends ConsumerWidget {
               ),
               ButtonSegment(
                 value: SonaBackgroundMode.solid,
-                label: Text('Solid'),
+                label: Text('Carbon'),
               ),
               ButtonSegment(
                 value: SonaBackgroundMode.gradient,
-                label: Text('Gradient'),
+                label: Text('Livery'),
               ),
               ButtonSegment(
                 value: SonaBackgroundMode.customImage,
@@ -128,13 +163,21 @@ class AppearanceScreen extends ConsumerWidget {
           ),
           const SizedBox(height: 14),
           GlassSurface(
-            borderRadius: 20,
+            borderRadius: 10,
+            accentStripe: true,
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
             child: Column(
               children: [
                 Row(
                   children: [
-                    const Text('Blur'),
+                    const Text(
+                      'BLUR',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.8,
+                        fontSize: 12,
+                      ),
+                    ),
                     const Spacer(),
                     Text(config.blurSigma.round().toString()),
                   ],
@@ -148,7 +191,14 @@ class AppearanceScreen extends ConsumerWidget {
                 ),
                 Row(
                   children: [
-                    const Text('Dim'),
+                    const Text(
+                      'DIM',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.8,
+                        fontSize: 12,
+                      ),
+                    ),
                     const Spacer(),
                     Text('${(config.dimOpacity * 100).round()}%'),
                   ],

@@ -1,10 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../../models/track.dart';
-import '../theme.dart';
 
-/// Fast, non-blurred translucent track row so scrolling stays locked at
-/// 60/120fps on both iOS and Android.
+/// Fast, non-blurred motorsport telemetry track row so scrolling stays locked
+/// at 60/120fps on both iOS and Android.
 class TrackTile extends StatelessWidget {
   const TrackTile({
     super.key,
@@ -12,6 +11,7 @@ class TrackTile extends StatelessWidget {
     required this.onTap,
     this.isPlaying = false,
     this.isDownloaded = false,
+    this.leading,
     this.trailing,
   });
 
@@ -19,31 +19,52 @@ class TrackTile extends StatelessWidget {
   final VoidCallback onTap;
   final bool isPlaying;
   final bool isDownloaded;
+  final Widget? leading;
   final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final accent = Theme.of(context).colorScheme.primary;
     final bg = isPlaying
-        ? SonaTheme.accent.withValues(alpha: isDark ? 0.18 : 0.12)
+        ? accent.withValues(alpha: isDark ? 0.16 : 0.10)
         : (isDark
-            ? Colors.white.withValues(alpha: 0.04)
-            : Colors.white.withValues(alpha: 0.65));
+            ? const Color(0xFF14161C).withValues(alpha: 0.78)
+            : Colors.white.withValues(alpha: 0.82));
+    final borderColor = isPlaying
+        ? accent.withValues(alpha: 0.55)
+        : (isDark
+            ? Colors.white.withValues(alpha: 0.08)
+            : Colors.black.withValues(alpha: 0.07));
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3.5),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
       child: Material(
         color: bg,
-        borderRadius: BorderRadius.circular(18),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(color: borderColor, width: 1),
+        ),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
-          borderRadius: BorderRadius.circular(18),
           onTap: onTap,
-          child: Padding(
+          child: Container(
+            decoration: isPlaying
+                ? BoxDecoration(
+                    border: Border(
+                      left: BorderSide(color: accent, width: 3.5),
+                    ),
+                  )
+                : null,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             child: Row(
               children: [
+                if (leading != null) ...[
+                  leading!,
+                  const SizedBox(width: 6),
+                ],
                 _ArtworkThumb(url: track.artworkUrl),
-                const SizedBox(width: 12),
+                const SizedBox(width: 11),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -53,10 +74,10 @@ class TrackTile extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontSize: 14,
+                          fontSize: 13.5,
                           fontWeight:
-                              isPlaying ? FontWeight.w700 : FontWeight.w600,
-                          color: isPlaying ? SonaTheme.accent : null,
+                              isPlaying ? FontWeight.w800 : FontWeight.w600,
+                          color: isPlaying ? accent : null,
                         ),
                       ),
                       const SizedBox(height: 3),
@@ -74,10 +95,10 @@ class TrackTile extends StatelessWidget {
                           ),
                           if (isDownloaded) ...[
                             const SizedBox(width: 5),
-                            const Icon(
+                            Icon(
                               Icons.offline_pin_rounded,
                               size: 14,
-                              color: SonaTheme.accent,
+                              color: accent,
                             ),
                           ],
                         ],
@@ -92,6 +113,8 @@ class TrackTile extends StatelessWidget {
                       _formatDuration(track.duration),
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                             fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: const [FontFeature.tabularFigures()],
                           ),
                     ),
                   ),
@@ -119,10 +142,10 @@ class _ArtworkThumb extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return ClipRRect(
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(7),
       child: SizedBox(
-        width: 48,
-        height: 48,
+        width: 46,
+        height: 46,
         child: url != null && url!.isNotEmpty
             ? Image.network(
                 url!,
@@ -137,11 +160,11 @@ class _ArtworkThumb extends StatelessWidget {
   }
 
   Widget _placeholder(bool isDark) => Container(
-        color: isDark ? const Color(0xFF1F2333) : const Color(0xFFE3E7F0),
+        color: isDark ? const Color(0xFF1F2330) : const Color(0xFFE0E4EC),
         child: Icon(
           Icons.music_note_rounded,
           color: isDark ? Colors.white54 : Colors.black45,
-          size: 22,
+          size: 20,
         ),
       );
 }
@@ -153,24 +176,25 @@ class _SourceBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final color = switch (source) {
-      MusicSource.youtubeMusic => const Color(0xFFFF4B5C),
-      MusicSource.soundCloud => const Color(0xFFFF7A2F),
-      MusicSource.googleDrive => const Color(0xFF28A745),
-      MusicSource.local => const Color(0xFF8B5CF6),
+      MusicSource.youtubeMusic => const Color(0xFFE10600),
+      MusicSource.soundCloud => const Color(0xFFFF8000),
+      MusicSource.googleDrive => const Color(0xFF229971),
+      MusicSource.local => const Color(0xFF00D2BE),
     };
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.16),
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: color.withValues(alpha: 0.35), width: 0.7),
       ),
       child: Text(
         source.badge.toUpperCase(),
         style: TextStyle(
-          fontSize: 9.5,
-          fontWeight: FontWeight.w800,
+          fontSize: 9,
+          fontWeight: FontWeight.w900,
           color: color,
-          letterSpacing: 0.3,
+          letterSpacing: 0.6,
         ),
       ),
     );

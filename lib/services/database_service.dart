@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../models/download_item.dart';
 import '../models/eq_profile.dart';
+import '../models/lyrics.dart';
 import '../models/playlist.dart';
 import '../models/track.dart';
 
@@ -28,7 +30,7 @@ class DatabaseService {
     final dbPath = p.join(dbDir, 'sona.db');
     _db = await openDatabase(
       dbPath,
-      version: 2,
+      version: 3,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE tracks (
@@ -106,10 +108,21 @@ class DatabaseService {
         ''');
 
         await _createEqProfilesTable(db);
+        await _createV3Tables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await _createEqProfilesTable(db);
+        }
+        if (oldVersion < 3) {
+          try {
+            await db.execute(
+              'ALTER TABLE eq_profiles ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0',
+            );
+          } catch (_) {
+            // Column already present on fresh v2->v3 installs.
+          }
+          await _createV3Tables(db);
         }
       },
       onConfigure: (db) async {
@@ -129,7 +142,39 @@ class DatabaseService {
         preamp_db REAL NOT NULL DEFAULT 0.0,
         gains_json TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1,
+        is_custom INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
+      )
+    ''');
+  }
+
+  Future<void> _createV3Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS playback_session (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        queue_json TEXT NOT NULL,
+        current_index INTEGER NOT NULL,
+        position_ms INTEGER NOT NULL DEFAULT 0,
+        shuffle INTEGER NOT NULL DEFAULT 0,
+        repeat_mode TEXT NOT NULL DEFAULT 'off',
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS lyrics_cache (
+        track_key TEXT PRIMARY KEY,
+        synced_lrc TEXT,
+        plain_lyrics TEXT,
+        is_instrumental INTEGER NOT NULL DEFAULT 0,
+        fetched_at INTEGER NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS search_history (
+        query TEXT PRIMARY KEY,
+        searched_at INTEGER NOT NULL
       )
     ''');
   }
@@ -429,6 +474,171 @@ class DatabaseService {
   Future<void> deleteEqProfile(String id) async {
     final db = await database;
     await db.delete('eq_profiles', where: 'id = ?', whereArgs: [id]);
+    _notify();
+  }
+
+  // ---- Playlist Track Reordering ----
+
+  Future<void> reorderPlaylistTracks(
+    String playlistId,
+    List<String> orderedTrackKeys,
+  ) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      for (var i = 0; i < orderedTrackKeys.length; i++) {
+        await txn.update(
+          'playlist_tracks',
+          {'position': i},
+          where: 'playlist_id = ? AND track_key = ?',
+          whereArgs: [playlistId, orderedTrackKeys[i]],
+        );
+      }
+    });
+    _notify();
+  }
+
+  // ---- Playback Session Persistence ----
+
+  Future<void> savePlaybackSession({
+    required List<Track> queue,
+    required int currentIndex,
+    required Duration position,
+    required bool shuffle,
+    required String repeatMode,
+  }) async {
+    final db = await database;
+    if (queue.isEmpty) {
+      await db.delete('playback_session');
+      return;
+    }
+    await db.insert(
+      'playback_session',
+      {
+        'id': 1,
+        'queue_json': jsonEncode(queue.map((t) => t.toJson()).toList()),
+        'current_index': currentIndex.clamp(0, queue.length - 1),
+        'position_ms': position.inMilliseconds,
+        'shuffle': shuffle ? 1 : 0,
+        'repeat_mode': repeatMode,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<
+      ({
+        List<Track> queue,
+        int currentIndex,
+        Duration position,
+        bool shuffle,
+        String repeatMode,
+      })?> loadPlaybackSession() async {
+    final db = await database;
+    final rows = await db.query('playback_session', where: 'id = 1', limit: 1);
+    if (rows.isEmpty) return null;
+    final row = rows.first;
+    try {
+      final rawList = jsonDecode(row['queue_json'] as String) as List<dynamic>;
+      final tracks = rawList
+          .map((e) => Track.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+      if (tracks.isEmpty) return null;
+      return (
+        queue: tracks,
+        currentIndex: ((row['current_index'] as int?) ?? 0)
+            .clamp(0, tracks.length - 1),
+        position: Duration(milliseconds: (row['position_ms'] as int?) ?? 0),
+        shuffle: ((row['shuffle'] as int?) ?? 0) == 1,
+        repeatMode: (row['repeat_mode'] as String?) ?? 'off',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ---- Lyrics Cache ----
+
+  Future<TrackLyrics?> getCachedLyrics(String trackKey) async {
+    final db = await database;
+    final rows = await db.query(
+      'lyrics_cache',
+      where: 'track_key = ?',
+      whereArgs: [trackKey],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.first;
+    final syncedRaw = row['synced_lrc'] as String?;
+    final plainRaw = row['plain_lyrics'] as String?;
+    final instrumental = ((row['is_instrumental'] as int?) ?? 0) == 1;
+    return TrackLyrics(
+      syncedLines: syncedRaw != null && syncedRaw.isNotEmpty
+          ? TrackLyrics.parseLrc(syncedRaw)
+          : const [],
+      syncedLrc: syncedRaw,
+      plainLyrics: plainRaw,
+      isInstrumental: instrumental,
+    );
+  }
+
+  Future<void> cacheLyrics(String trackKey, TrackLyrics lyrics) async {
+    final db = await database;
+    await db.insert(
+      'lyrics_cache',
+      {
+        'track_key': trackKey,
+        'synced_lrc': lyrics.syncedLrc,
+        'plain_lyrics': lyrics.plainLyrics,
+        'is_instrumental': lyrics.isInstrumental ? 1 : 0,
+        'fetched_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  // ---- Search History ----
+
+  Future<void> recordSearchQuery(String query) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return;
+    final db = await database;
+    await db.insert(
+      'search_history',
+      {
+        'query': trimmed,
+        'searched_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    await db.execute('''
+      DELETE FROM search_history WHERE query NOT IN (
+        SELECT query FROM search_history ORDER BY searched_at DESC LIMIT 20
+      )
+    ''');
+    _notify();
+  }
+
+  Future<List<String>> getSearchHistory({int limit = 15}) async {
+    final db = await database;
+    final rows = await db.query(
+      'search_history',
+      columns: ['query'],
+      orderBy: 'searched_at DESC',
+      limit: limit,
+    );
+    return rows.map((r) => r['query'] as String).toList();
+  }
+
+  Future<void> removeSearchQuery(String query) async {
+    final db = await database;
+    await db.delete('search_history', where: 'query = ?', whereArgs: [query]);
+    _notify();
+  }
+
+  Future<void> clearSearchHistory() async {
+    final db = await database;
+    await db.delete('search_history');
     _notify();
   }
 }

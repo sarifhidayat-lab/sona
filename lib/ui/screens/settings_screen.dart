@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/providers.dart';
+import '../widgets/f1_widgets.dart';
 import 'appearance_screen.dart';
 import 'equalizer_screen.dart';
 
@@ -50,14 +51,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       child: ListView(
         padding: const EdgeInsets.fromLTRB(14, 12, 14, 180),
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, 0, 4, 12),
-            child: Text('Settings', style: Theme.of(context).textTheme.titleLarge),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(2, 0, 2, 12),
+            child: F1SectionHeader(
+              title: 'Setup & Telemetry',
+              subtitle: 'Audio DSP • Livery • Backup',
+            ),
           ),
 
           // Audio, DSP & Appearance
           Card(
-            elevation: 0,
             child: Column(
               children: [
                 ListTile(
@@ -73,8 +76,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.palette_outlined),
-                  title: const Text('Theme & Background'),
-                  subtitle: const Text('Light, Dark, AMOLED, custom photo & blur'),
+                  title: const Text('Livery & Cockpit Theme'),
+                  subtitle: const Text(
+                    'F1 accents, Tarmac, AMOLED, custom photo & blur',
+                  ),
                   trailing: const Icon(Icons.chevron_right_rounded),
                   onTap: () => AppearanceScreen.open(context),
                 ),
@@ -127,7 +132,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           ),
 
           Card(
-            elevation: 0,
             child: ListTile(
               leading: const Icon(Icons.cloud_outlined),
               title: const Text('Google Drive (optional)'),
@@ -157,7 +161,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           Card(
-            elevation: 0,
             child: ListTile(
               leading: const Icon(Icons.folder_outlined),
               title: const Text('Offline download folder'),
@@ -165,7 +168,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           Card(
-            elevation: 0,
             child: SwitchListTile(
               secondary: const Icon(Icons.hd_outlined),
               title: const Text('Upgrade cache on Wi-Fi / fast only'),
@@ -180,12 +182,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           Card(
-            elevation: 0,
             child: Column(
               children: [
                 ListTile(
                   leading: const Icon(Icons.upload_file_outlined),
-                  title: const Text('Export playlists (JSON)'),
+                  title: const Text('Export full backup (JSON v2)'),
+                  subtitle: const Text(
+                    'Playlists, favorites, EQ presets & livery settings',
+                  ),
                   onTap: () async {
                     try {
                       await backup.exportAndShare();
@@ -200,15 +204,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.download_for_offline_outlined),
-                  title: const Text('Import playlists (JSON)'),
+                  title: const Text('Import backup (JSON v1 / v2)'),
                   onTap: () async {
                     try {
                       final res = await backup.pickAndImport();
-                      if (!context.mounted || res == null) return;
+                      if (res == null) return;
+                      await dsp.init();
+                      await ref.read(appearanceProvider.notifier).reload();
+                      if (!context.mounted) return;
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
                           content: Text(
-                            'Imported ${res.playlistsImported} playlists & ${res.favoritesImported} favorites',
+                            'Imported ${res.playlistsImported} playlists, '
+                            '${res.favoritesImported} favorites, '
+                            '${res.eqProfilesImported} EQ profiles',
                           ),
                         ),
                       );
@@ -224,7 +233,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           Card(
-            elevation: 0,
             child: ListTile(
               leading: const Icon(Icons.delete_sweep_outlined),
               title: const Text('Clear listening history'),
@@ -240,8 +248,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           const SizedBox(height: 12),
           Center(
             child: Text(
-              'Sona v1.1.0 • Lossless, DSD, EQ, YT Music, SoundCloud & Drive',
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(fontSize: 12),
+              'SONA v1.2.0 • Lossless, DSD, EQ, Lyrics, YT Music, SoundCloud & Drive',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    fontSize: 11.5,
+                    letterSpacing: 0.4,
+                  ),
             ),
           ),
         ],

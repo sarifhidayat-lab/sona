@@ -181,6 +181,10 @@ class DownloadManager {
   }
 
   Future<void> _enqueuePendingUpgrades() async {
+    final wifiOnly = (await _db.getSetting('upgrade_wifi_only')) == '1';
+    if (wifiOnly && _networkMonitor.currentTier != NetworkTier.fast) {
+      return;
+    }
     final pending = await _db.getUpgradePendingDownloads();
     for (final item in pending) {
       if (_activeKeys.contains(item.trackId)) continue;

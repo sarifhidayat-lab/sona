@@ -1,5 +1,5 @@
 name: sona
-description: "A new Flutter project."
+description: "Sona — F1-inspired lossless Flutter music player with 29-band DSP, synced lyrics, YouTube Music, SoundCloud, Google Drive & local playback."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.0+1
+version: 1.2.0+2
 
 environment:
   sdk: ^3.14.0
@@ -36,7 +36,6 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   flutter_riverpod: ^3.5.0
-  just_audio: ^0.10.6
   audio_service: ^0.18.19
   youtube_explode_dart: ^3.1.0
   soundcloud_explode_dart: ^1.1.0

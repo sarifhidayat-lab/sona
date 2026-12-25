@@ -4,7 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../models/download_item.dart';
 import '../../models/track.dart';
 import '../../state/providers.dart';
-import '../theme.dart';
+import '../widgets/add_to_playlist_sheet.dart';
+import '../widgets/f1_widgets.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/track_tile.dart';
 
@@ -28,9 +29,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     super.dispose();
   }
 
-  Future<void> _runSearch() async {
-    final q = _controller.text.trim();
+  Future<void> _runSearch([String? overrideQuery]) async {
+    final q = (overrideQuery ?? _controller.text).trim();
     if (q.isEmpty) return;
+    if (overrideQuery != null) {
+      _controller.text = q;
+    }
 
     setState(() {
       _loading = true;
@@ -39,6 +43,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
     try {
       final resolver = ref.read(trackResolverProvider);
+      if (!resolver.isSupportedUrl(q)) {
+        await ref.read(databaseServiceProvider).recordSearchQuery(q);
+      }
       final bundle = await resolver.search(q, filter: _filter, limit: 20);
       if (!mounted) return;
       setState(() {
@@ -64,6 +71,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         .map((d) => d.trackId)
         .toSet();
     final snap = ref.watch(playbackSnapshotProvider).value;
+    final history = ref.watch(searchHistoryProvider).value ?? const [];
 
     return SafeArea(
       bottom: false,
@@ -71,37 +79,42 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(18, 12, 18, 10),
-            child: Row(
-              children: [
-                Text('Sona', style: Theme.of(context).textTheme.titleLarge),
-                const Spacer(),
-                IconButton(
-                  tooltip: 'Open local audio/video file',
-                  icon: const Icon(Icons.audio_file_outlined),
-                  onPressed: () async {
-                    final local = await ref
-                        .read(localMediaProvider)
-                        .pickLocalFiles();
-                    if (local.isNotEmpty) {
-                      await handler.playTracks(local);
-                    }
-                  },
-                ),
-                if (_results.length > 1)
-                  TextButton.icon(
-                    onPressed: () =>
-                        ref.read(downloadManagerProvider).enqueueAll(_results),
-                    icon: const Icon(Icons.download_rounded, size: 18),
-                    label: const Text('Save all'),
+            padding: const EdgeInsets.fromLTRB(16, 12, 14, 10),
+            child: F1SectionHeader(
+              title: 'Sona',
+              subtitle: 'Lossless • YT Music • SoundCloud • Drive',
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'Open local audio/video file',
+                    icon: const Icon(Icons.audio_file_outlined),
+                    onPressed: () async {
+                      final local = await ref
+                          .read(localMediaProvider)
+                          .pickLocalFiles();
+                      if (local.isNotEmpty) {
+                        await handler.playTracks(local);
+                      }
+                    },
                   ),
-              ],
+                  if (_results.length > 1)
+                    TextButton.icon(
+                      onPressed: () => ref
+                          .read(downloadManagerProvider)
+                          .enqueueAll(_results),
+                      icon: const Icon(Icons.download_rounded, size: 17),
+                      label: const Text('SAVE ALL'),
+                    ),
+                ],
+              ),
             ),
           ),
           GlassSurface(
             margin: const EdgeInsets.symmetric(horizontal: 14),
-            borderRadius: 24,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+            borderRadius: 10,
+            accentStripe: true,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
             child: Row(
               children: [
                 const Icon(Icons.search_rounded, size: 20),
@@ -118,17 +131,21 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     ),
                   ),
                 ),
-                if (_controller.text.isNotEmpty)
-                  IconButton(
-                    icon: const Icon(Icons.clear_rounded, size: 18),
-                    onPressed: () {
-                      _controller.clear();
-                      setState(() {
-                        _results = const [];
-                        _error = null;
-                      });
-                    },
-                  ),
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _controller,
+                  builder: (_, val, _) => val.text.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.clear_rounded, size: 18),
+                          onPressed: () {
+                            _controller.clear();
+                            setState(() {
+                              _results = const [];
+                              _error = null;
+                            });
+                          },
+                        )
+                      : const SizedBox.shrink(),
+                ),
                 IconButton(
                   icon: const Icon(Icons.arrow_forward_rounded, size: 20),
                   onPressed: _runSearch,
@@ -143,7 +160,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             child: Row(
               children: [
                 _FilterPill(
-                  label: 'All',
+                  label: 'ALL',
                   selected: _filter == null,
                   onTap: () {
                     setState(() => _filter = null);
@@ -151,7 +168,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                   },
                 ),
                 _FilterPill(
-                  label: 'YouTube Music',
+                  label: 'YOUTUBE MUSIC',
                   selected: _filter == MusicSource.youtubeMusic,
                   onTap: () {
                     setState(() => _filter = MusicSource.youtubeMusic);
@@ -159,7 +176,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                   },
                 ),
                 _FilterPill(
-                  label: 'SoundCloud',
+                  label: 'SOUNDCLOUD',
                   selected: _filter == MusicSource.soundCloud,
                   onTap: () {
                     setState(() => _filter = MusicSource.soundCloud);
@@ -167,7 +184,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                   },
                 ),
                 _FilterPill(
-                  label: 'Google Drive',
+                  label: 'GOOGLE DRIVE',
                   selected: _filter == MusicSource.googleDrive,
                   onTap: () {
                     setState(() => _filter = MusicSource.googleDrive);
@@ -190,16 +207,45 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
               ),
             )
           else if (_results.isEmpty)
-            const Expanded(
-              child: Center(
-                child: Padding(
-                  padding: EdgeInsets.all(24),
-                  child: Text(
-                    'No login needed.\nSearch YouTube Music & SoundCloud,\nor paste any YT, SoundCloud, or Drive link.',
-                    textAlign: TextAlign.center,
-                  ),
-                ),
-              ),
+            Expanded(
+              child: history.isEmpty
+                  ? const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Text(
+                          'NO LOGIN REQUIRED.\nSearch YouTube Music & SoundCloud,\nor paste any YT, SoundCloud, or Drive link.',
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    )
+                  : ListView(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 180),
+                      children: [
+                        F1SectionHeader(
+                          title: 'Recent Searches',
+                          trailing: TextButton(
+                            onPressed: () => ref
+                                .read(databaseServiceProvider)
+                                .clearSearchHistory(),
+                            child: const Text('CLEAR'),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: history.map((q) {
+                            return InputChip(
+                              label: Text(q),
+                              onPressed: () => _runSearch(q),
+                              onDeleted: () => ref
+                                  .read(databaseServiceProvider)
+                                  .removeSearchQuery(q),
+                            );
+                          }).toList(),
+                        ),
+                      ],
+                    ),
             )
           else
             Expanded(
@@ -238,34 +284,36 @@ class _FilterPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final accent = Theme.of(context).colorScheme.primary;
     return Padding(
       padding: const EdgeInsets.only(right: 8),
       child: InkWell(
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(7),
         onTap: onTap,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
+            borderRadius: BorderRadius.circular(7),
             color: selected
-                ? SonaTheme.accent
+                ? accent
                 : (isDark
-                    ? Colors.white.withValues(alpha: 0.08)
-                    : Colors.white.withValues(alpha: 0.72)),
+                    ? const Color(0xFF171A21)
+                    : Colors.white.withValues(alpha: 0.80)),
             border: Border.all(
               color: selected
-                  ? Colors.transparent
+                  ? accent
                   : (isDark
-                      ? Colors.white.withValues(alpha: 0.12)
-                      : Colors.black.withValues(alpha: 0.06)),
+                      ? Colors.white.withValues(alpha: 0.14)
+                      : Colors.black.withValues(alpha: 0.10)),
             ),
           ),
           child: Text(
             label,
             style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
+              fontSize: 11,
+              letterSpacing: 0.8,
+              fontWeight: FontWeight.w800,
               color: selected ? Colors.white : null,
             ),
           ),
@@ -286,8 +334,14 @@ class _TrackMenuButton extends ConsumerWidget {
       onSelected: (value) async {
         final db = ref.read(databaseServiceProvider);
         switch (value) {
+          case 'next':
+            await ref.read(audioHandlerProvider).playNext(track);
+            break;
           case 'queue':
             await ref.read(audioHandlerProvider).enqueueTrack(track);
+            break;
+          case 'playlist':
+            if (context.mounted) await AddToPlaylistSheet.show(context, track);
             break;
           case 'like':
             await db.toggleFavorite(track);
@@ -298,7 +352,9 @@ class _TrackMenuButton extends ConsumerWidget {
         }
       },
       itemBuilder: (_) => const [
+        PopupMenuItem(value: 'next', child: Text('Play next')),
         PopupMenuItem(value: 'queue', child: Text('Add to queue')),
+        PopupMenuItem(value: 'playlist', child: Text('Add to playlist')),
         PopupMenuItem(value: 'like', child: Text('Toggle favorite')),
         PopupMenuItem(value: 'download', child: Text('Download offline')),
       ],

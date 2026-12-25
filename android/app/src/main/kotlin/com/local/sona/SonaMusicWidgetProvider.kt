@@ -1,22 +1,40 @@
 package com.local.sona
 
+import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
 import android.content.Context
-import android.content.SharedPreferences
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.widget.RemoteViews
-import es.antonborri.home_widget.HomeWidgetLaunchIntent
-import es.antonborri.home_widget.HomeWidgetProvider
 import java.io.File
 
-class SonaMusicWidgetProvider : HomeWidgetProvider() {
+class SonaMusicWidgetProvider : AppWidgetProvider() {
+    companion object {
+        const val PREFS_NAME = "sona_home_widget"
+        const val EXTRA_WIDGET_ACTION = "com.local.sona.WIDGET_ACTION"
+
+        fun requestUpdate(context: Context) {
+            val manager = AppWidgetManager.getInstance(context)
+            val component = ComponentName(context, SonaMusicWidgetProvider::class.java)
+            val ids = manager.getAppWidgetIds(component)
+            if (ids.isEmpty()) return
+            val intent = Intent(context, SonaMusicWidgetProvider::class.java).apply {
+                action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
+            }
+            context.sendBroadcast(intent)
+        }
+    }
+
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
-        appWidgetIds: IntArray,
-        widgetData: SharedPreferences
+        appWidgetIds: IntArray
     ) {
+        val widgetData = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val title = widgetData.getString("title", "Sona") ?: "Sona"
         val artist = widgetData.getString("artist", "Tap to play") ?: "Tap to play"
         val isPlaying = widgetData.getBoolean("isPlaying", false)
@@ -44,34 +62,42 @@ class SonaMusicWidgetProvider : HomeWidgetProvider() {
 
                 setOnClickPendingIntent(
                     R.id.widget_root,
-                    HomeWidgetLaunchIntent.getActivity(context, MainActivity::class.java)
+                    buildActionIntent(context, requestCode = 0, action = null)
                 )
                 setOnClickPendingIntent(
                     R.id.widget_prev,
-                    HomeWidgetLaunchIntent.getActivity(
-                        context,
-                        MainActivity::class.java,
-                        Uri.parse("sona://previous")
-                    )
+                    buildActionIntent(context, requestCode = 1, action = "previous")
                 )
                 setOnClickPendingIntent(
                     R.id.widget_play_pause,
-                    HomeWidgetLaunchIntent.getActivity(
-                        context,
-                        MainActivity::class.java,
-                        Uri.parse("sona://play_pause")
-                    )
+                    buildActionIntent(context, requestCode = 2, action = "play_pause")
                 )
                 setOnClickPendingIntent(
                     R.id.widget_next,
-                    HomeWidgetLaunchIntent.getActivity(
-                        context,
-                        MainActivity::class.java,
-                        Uri.parse("sona://next")
-                    )
+                    buildActionIntent(context, requestCode = 3, action = "next")
                 )
             }
             appWidgetManager.updateAppWidget(widgetId, views)
         }
+    }
+
+    private fun buildActionIntent(
+        context: Context,
+        requestCode: Int,
+        action: String?
+    ): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            if (action != null) {
+                data = Uri.parse("sona://$action")
+                putExtra(EXTRA_WIDGET_ACTION, action)
+            }
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
     }
 }

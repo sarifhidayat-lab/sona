@@ -1,24 +1,21 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:home_widget/home_widget.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/track.dart';
 
-@pragma('vm:entry-point')
-Future<void> sonaWidgetBackgroundCallback(Uri? uri) async {
-  // Handled directly by AppAudioHandler when app isolate is active;
-  // Android AppWidgetProvider routes media actions via MediaButtonReceiver.
-}
-
-/// Syncs lightweight track state to Android AppWidget & iOS WidgetKit.
+/// Syncs lightweight track state to Android AppWidget & iOS WidgetKit via a
+/// direct native MethodChannel (no third-party home_widget plugin / KGP).
 class HomeWidgetService {
   HomeWidgetService({http.Client? httpClient})
       : _http = httpClient ?? http.Client();
 
+  static const MethodChannel _channel =
+      MethodChannel('com.local.sona/home_widget');
   static const String appGroupId = 'group.com.local.sona';
   static const String androidWidgetName = 'SonaMusicWidgetProvider';
   static const String iosWidgetName = 'SonaWidget';
@@ -31,18 +28,21 @@ class HomeWidgetService {
     required void Function(String action) onAction,
   }) async {
     try {
-      await HomeWidget.setAppGroupId(appGroupId);
-      await HomeWidget.registerInteractivityCallback(
-        sonaWidgetBackgroundCallback,
-      );
-      HomeWidget.widgetClicked.listen((uri) {
-        final action = uri?.host;
-        if (action != null && action.isNotEmpty) {
-          onAction(action);
+      _channel.setMethodCallHandler((call) async {
+        if (call.method == 'onWidgetAction') {
+          final action = call.arguments as String?;
+          if (action != null && action.isNotEmpty) {
+            onAction(action);
+          }
         }
       });
+      final initialAction =
+          await _channel.invokeMethod<String>('getInitialAction');
+      if (initialAction != null && initialAction.isNotEmpty) {
+        onAction(initialAction);
+      }
     } catch (_) {
-      // Widget bridge is unavailable on non-mobile test runners.
+      // Widget bridge is unavailable on non-mobile / test runners.
     }
   }
 
@@ -52,43 +52,27 @@ class HomeWidgetService {
     String? qualityLabel,
   }) async {
     try {
-      await HomeWidget.saveWidgetData<String>(
-        'title',
-        track?.title ?? 'Sona',
-      );
-      await HomeWidget.saveWidgetData<String>(
-        'artist',
-        track?.artist ?? 'Tap to play',
-      );
-      await HomeWidget.saveWidgetData<String>(
-        'source',
-        track?.source.badge.toUpperCase() ?? '',
-      );
-      await HomeWidget.saveWidgetData<String>(
-        'quality',
-        qualityLabel ?? '',
-      );
-      await HomeWidget.saveWidgetData<bool>('isPlaying', isPlaying);
-
       final artUrl = track?.artworkUrl;
+      String artworkPath = '';
       if (artUrl != null && artUrl.isNotEmpty) {
         if (artUrl != _lastArtUrl) {
           final path = await _cacheWidgetArtwork(artUrl);
           _lastArtUrl = artUrl;
           _lastArtPath = path;
         }
-        await HomeWidget.saveWidgetData<String>(
-          'artworkPath',
-          _lastArtPath ?? '',
-        );
-      } else {
-        await HomeWidget.saveWidgetData<String>('artworkPath', '');
+        artworkPath = _lastArtPath ?? '';
       }
 
-      await HomeWidget.updateWidget(
-        androidName: androidWidgetName,
-        iOSName: iosWidgetName,
-      );
+      await _channel.invokeMethod<void>('updateWidget', {
+        'title': track?.title ?? 'Sona',
+        'artist': track?.artist ?? 'Tap to play',
+        'source': track?.source.badge.toUpperCase() ?? '',
+        'quality': qualityLabel ?? '',
+        'isPlaying': isPlaying,
+        'artworkPath': artworkPath,
+        'appGroupId': appGroupId,
+        'iosWidgetName': iosWidgetName,
+      });
     } catch (_) {
       // Never block playback if widget update fails.
     }

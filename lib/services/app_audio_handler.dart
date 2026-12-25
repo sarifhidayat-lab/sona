@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart' as mk;
 
 import '../core/crossfade_curve.dart';
@@ -13,6 +15,7 @@ import 'database_service.dart';
 import 'download_manager.dart';
 import 'dsp_service.dart';
 import 'home_widget_service.dart';
+import 'local_stream_proxy.dart';
 import 'network_quality_monitor.dart';
 import 'track_resolver.dart';
 
@@ -106,6 +109,9 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   final NetworkQualityMonitor _networkMonitor;
   final DownloadManager _downloadManager;
   final HomeWidgetService _widgetService;
+  final LocalStreamProxy _streamProxy = LocalStreamProxy();
+  static const MethodChannel _ytPlayerChannel =
+      MethodChannel('com.local.sona/yt_extractor');
   final DspService _dsp;
 
   late mk.Player _primary;
@@ -131,6 +137,9 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   String? _lastError;
   bool _isSwitching = false;
   bool _isCrossfading = false;
+  bool _afUnsupported = Platform.isAndroid;
+  bool _usingYtWebView = false;
+  bool _ytEndedHandled = false;
   bool _hasLoadedCurrentInPlayer = false;
   Duration? _pendingRestorePosition;
 
@@ -188,6 +197,7 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         osc: false,
         title: 'Sona',
         bufferSize: 16 * 1024 * 1024,
+        logLevel: mk.MPVLogLevel.error,
       ),
     );
     _applyAudioOnlyProps(player);
@@ -210,7 +220,10 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final platform = player.platform;
     if (platform is mk.NativePlayer) {
       try {
-        await platform.setProperty('af', afChain);
+        // media_kit_libs_audio on Android omits lavfi filters (dynaudnorm,
+        // alimiter, equalizer); passing them causes mpv to abort playback with
+        // "Audio filter initialized failed!".
+        await platform.setProperty('af', _afUnsupported ? '' : afChain);
       } catch (_) {}
     }
   }
@@ -321,9 +334,23 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _primarySubs.add(_primary.stream.error.listen((err) {
       final msg = err.trim();
       if (msg.isEmpty) return;
+      debugPrint('[Sona/mpv ERROR] $msg');
+      if (msg.contains('Audio filter') && !_afUnsupported) {
+        _afUnsupported = true;
+        unawaited(_applyAfChain(_primary, ''));
+        if (_secondary != null) unawaited(_applyAfChain(_secondary!, ''));
+        unawaited(_loadAndPlayCurrent(seekTo: _position));
+        return;
+      }
       _lastError = msg;
       _isBuffering = false;
       _emitSnapshot();
+    }));
+
+    _primarySubs.add(_primary.stream.log.listen((log) {
+      if (log.level == 'error' || log.level == 'fatal' || log.level == 'warn') {
+        debugPrint('[Sona/mpv ${log.level}] ${log.prefix}: ${log.text}');
+      }
     }));
 
     _afSub ??= _dsp.afChainStream.listen((af) {
@@ -352,6 +379,38 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           break;
       }
     }));
+
+    if (Platform.isAndroid) {
+      _ytPlayerChannel.setMethodCallHandler((call) async {
+        if (call.method != 'onYtState' || !_usingYtWebView) return;
+        final args = call.arguments as Map?;
+        if (args == null) return;
+        if (args['videoId'] != currentTrack?.id) return;
+
+        final wasPlaying = _isPlaying;
+        _isPlaying = args['playing'] == true;
+        _isBuffering = args['buffering'] == true;
+        final posMs = (args['positionMs'] as num?)?.toInt() ?? 0;
+        final durMs = (args['durationMs'] as num?)?.toInt() ?? 0;
+        _position = Duration(milliseconds: posMs);
+        if (durMs > 0) _duration = Duration(milliseconds: durMs);
+        if (_isPlaying) _lastError = null;
+        _emitSnapshot();
+
+        if (wasPlaying != _isPlaying) {
+          unawaited(_widgetService.update(
+            track: currentTrack,
+            isPlaying: _isPlaying,
+            qualityLabel: _activeQualityLabel,
+          ));
+        }
+
+        if (args['ended'] == true && !_ytEndedHandled && !_isSwitching) {
+          _ytEndedHandled = true;
+          unawaited(_onTrackCompleted());
+        }
+      });
+    }
   }
 
   // ---- Playback Settings ----
@@ -381,13 +440,22 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     await _db.setSetting('playback_speed', clamped.toStringAsFixed(2));
     await _primary.setRate(clamped);
     await _secondary?.setRate(clamped);
+    if (_usingYtWebView) {
+      unawaited(_ytPlayerChannel.invokeMethod('ytSetRate', {'rate': clamped}));
+    }
     _emitSnapshot();
   }
 
   Future<void> setVolume(double volume) async {
     _volume = volume.clamp(0.0, 1.0);
     if (_volume > 0) _isMuted = false;
-    await _primary.setVolume(_isMuted ? 0.0 : _volume * 100.0);
+    final effective = _isMuted ? 0.0 : _volume;
+    await _primary.setVolume(effective * 100.0);
+    if (_usingYtWebView) {
+      unawaited(
+        _ytPlayerChannel.invokeMethod('ytSetVolume', {'volume': effective}),
+      );
+    }
     _emitSnapshot();
   }
 
@@ -397,10 +465,20 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _isMuted = false;
       _volume = _preMuteVolume > 0 ? _preMuteVolume : 1.0;
       await _primary.setVolume(_volume * 100.0);
+      if (_usingYtWebView) {
+        unawaited(
+          _ytPlayerChannel.invokeMethod('ytSetVolume', {'volume': _volume}),
+        );
+      }
     } else {
       _preMuteVolume = _volume > 0 ? _volume : 1.0;
       _isMuted = true;
       await _primary.setVolume(0.0);
+      if (_usingYtWebView) {
+        unawaited(
+          _ytPlayerChannel.invokeMethod('ytSetVolume', {'volume': 0.0}),
+        );
+      }
     }
     _emitSnapshot();
   }
@@ -777,12 +855,25 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final label = tier == QualityTier.low && tiers.hasMultipleTiers
         ? 'Adaptive Low • ${info.label}'
         : info.label;
+    final media = await _buildMediaForStream(info);
     return (
-      media: mk.Media(info.url.toString(), httpHeaders: info.headers),
+      media: media,
       label: label,
       isOffline: false,
       tiers: tiers,
     );
+  }
+
+  Future<mk.Media> _buildMediaForStream(StreamInfo info) async {
+    if (info.isHls) {
+      final proxied = await _streamProxy.registerHls(
+        playlistUrl: info.url,
+        headers: info.headers ?? const {},
+        container: info.container,
+      );
+      return mk.Media(proxied.toString());
+    }
+    return mk.Media(info.url.toString(), httpHeaders: info.headers);
   }
 
   Future<void> _loadAndPlayCurrent({Duration? seekTo}) async {
@@ -799,6 +890,48 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _emitSnapshot();
 
     try {
+      // On Android, online YouTube Music tracks play through our native
+      // Chromium WebView engine (handles SABR + BotGuard PO Tokens natively).
+      if (Platform.isAndroid && track.source == MusicSource.youtubeMusic) {
+        final dl = await _db.getDownload(track.key);
+        final hasOffline = dl != null &&
+            dl.status == DownloadStatus.completed &&
+            _offlinePath(dl) != null;
+        if (!hasOffline) {
+          await _primary.pause();
+          _usingYtWebView = true;
+          _ytEndedHandled = false;
+          _playingOffline = false;
+          _currentTiers = null;
+          _isBuffering = true;
+          _position = seekTo ?? Duration.zero;
+          _duration = track.duration;
+          _activeQualityLabel = 'YT Audio • WebView';
+          _emitSnapshot();
+
+          await _ytPlayerChannel.invokeMethod('ytLoad', {
+            'videoId': track.id,
+            'play': true,
+            'volume': _isMuted ? 0.0 : _volume,
+            'rate': _playbackSpeed,
+          });
+          if (seekTo != null && seekTo > Duration.zero) {
+            await _ytPlayerChannel.invokeMethod(
+              'ytSeek',
+              {'positionMs': seekTo.inMilliseconds},
+            );
+          }
+          _persistSession(force: true);
+          unawaited(_db.recordHistory(track));
+          return;
+        }
+      }
+
+      if (_usingYtWebView) {
+        _usingYtWebView = false;
+        unawaited(_ytPlayerChannel.invokeMethod('ytStop'));
+      }
+
       final resolved = await _resolveMediaForTrack(track);
       if (resolved == null) {
         throw StateError('Unable to resolve ${track.title}');
@@ -809,6 +942,7 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           ? QualityTier.low
           : QualityTier.high;
       _activeQualityLabel = resolved.label;
+      debugPrint('[Sona/play] Opening ${track.source.name} (${track.id}): ${resolved.label}');
       await _primary.setVolume(_isMuted ? 0.0 : _volume * 100.0);
       await _primary.setRate(_playbackSpeed);
       await _primary.open(resolved.media, play: true);
@@ -817,9 +951,10 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       }
       _persistSession(force: true);
       unawaited(_db.recordHistory(track));
-    } catch (e) {
+    } catch (e, st) {
       // No automatic SoundCloud fallback: surface the error cleanly so the user
       // can tap Retry or manually Switch Source.
+      debugPrint('[Sona/play ERROR] ${track.source.name} (${track.id}): $e\n$st');
       _lastError = e.toString();
       _activeQualityLabel = 'Unavailable';
     } finally {
@@ -859,8 +994,9 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _isSwitching = true;
     _networkMonitor.notifySeekOrSwitch();
     try {
+      final media = await _buildMediaForStream(info);
       await _primary.open(
-        mk.Media(info.url.toString(), httpHeaders: info.headers),
+        media,
         play: wasPlaying,
       );
       await _primary.seek(pos);
@@ -903,17 +1039,31 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       await _loadAndPlayCurrent(seekTo: _pendingRestorePosition);
       return;
     }
+    if (_usingYtWebView) {
+      await _ytPlayerChannel.invokeMethod('ytPlay');
+      return;
+    }
     await _primary.play();
   }
 
   @override
   Future<void> pause() async {
     _persistSession(force: true);
+    if (_usingYtWebView) {
+      await _ytPlayerChannel.invokeMethod('ytPause');
+      _isPlaying = false;
+      _emitSnapshot();
+      return;
+    }
     await _primary.pause();
   }
 
   @override
   Future<void> stop() async {
+    if (_usingYtWebView) {
+      _usingYtWebView = false;
+      unawaited(_ytPlayerChannel.invokeMethod('ytStop'));
+    }
     await _primary.stop();
     await _secondary?.stop();
     _downloadManager.setCurrentlyPlayingTrack(null);
@@ -926,6 +1076,14 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _position = position;
     if (!_hasLoadedCurrentInPlayer && currentTrack != null) {
       _pendingRestorePosition = position;
+      _emitSnapshot();
+      return;
+    }
+    if (_usingYtWebView) {
+      await _ytPlayerChannel.invokeMethod(
+        'ytSeek',
+        {'positionMs': position.inMilliseconds},
+      );
       _emitSnapshot();
       return;
     }
@@ -1105,7 +1263,12 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     await _afSub?.cancel();
     await _tierSub?.cancel();
     await _snapshotController.close();
+    if (_usingYtWebView) {
+      _usingYtWebView = false;
+      unawaited(_ytPlayerChannel.invokeMethod('ytStop'));
+    }
     await _primary.dispose();
     await _secondary?.dispose();
+    await _streamProxy.dispose();
   }
 }

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../models/track.dart';
+import 'headunit_layout.dart';
 
 /// Fast, non-blurred motorsport telemetry track row so scrolling stays locked
 /// at 60/120fps on both iOS and Android.
@@ -25,6 +26,7 @@ class TrackTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isHeadunit = HeadunitLayout.isHeadunit(context);
     final accent = Theme.of(context).colorScheme.primary;
     final bg = isPlaying
         ? accent.withValues(alpha: isDark ? 0.16 : 0.10)
@@ -56,7 +58,10 @@ class TrackTile extends StatelessWidget {
                     ),
                   )
                 : null,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            padding: EdgeInsets.symmetric(
+              horizontal: isHeadunit ? 12 : 10,
+              vertical: isHeadunit ? 11 : 8,
+            ),
             child: Row(
               children: [
                 if (leading != null) ...[
@@ -74,7 +79,7 @@ class TrackTile extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontSize: 13.5,
+                          fontSize: isHeadunit ? 15 : 13.5,
                           fontWeight:
                               isPlaying ? FontWeight.w800 : FontWeight.w600,
                           color: isPlaying ? accent : null,

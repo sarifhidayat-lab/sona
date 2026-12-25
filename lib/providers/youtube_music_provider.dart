@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:youtube_explode_dart/youtube_explode_dart.dart'
     hide StreamInfo;
@@ -18,6 +20,36 @@ class YouTubeMusicProvider implements MusicProvider {
   final http.Client _http;
 
   static const int maxPlaylistImport = 150;
+  static const MethodChannel _extractorChannel =
+      MethodChannel('com.local.sona/yt_extractor');
+  static const String _iosClientVersion = '20.10.4';
+  static const String _iosUserAgent =
+      'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+
+  Future<bool> isSignedIn() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _extractorChannel.invokeMethod<bool>('isSignedIn') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> signIn() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _extractorChannel.invokeMethod<bool>('openSignIn') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> signOut() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _extractorChannel.invokeMethod<bool>('signOut');
+    } catch (_) {}
+  }
 
   @override
   MusicSource get source => MusicSource.youtubeMusic;
@@ -213,11 +245,21 @@ class YouTubeMusicProvider implements MusicProvider {
     return [_videoToTrack(video)];
   }
 
-  /// Resolves audio-only stream tiers using a multi-client fallback chain
-  /// (`androidVr` -> `tv` -> `ios` -> `safari`) without forcing a mismatched
-  /// `User-Agent` header that triggers HTTP 403.
+  /// Resolves audio-only stream tiers via direct InnerTube `IOS` first,
+  /// falling back to the `youtube_explode_dart` multi-client chain.
   @override
   Future<StreamTiers> resolveStreamTiers(String trackId) async {
+    Object? lastError;
+
+    // 1. Direct InnerTube IOS player API.
+    try {
+      final tiers = await _resolveViaInnerTubeIos(trackId);
+      if (tiers != null) return tiers;
+    } catch (e) {
+      lastError = e;
+    }
+
+    // 2. Fallback to youtube_explode_dart client chain.
     final clientChain = <List<YoutubeApiClient>>[
       [YoutubeApiClient.androidVr],
       [YoutubeApiClient.tv],
@@ -225,7 +267,6 @@ class YouTubeMusicProvider implements MusicProvider {
       [YoutubeApiClient.safari],
     ];
 
-    Object? lastError;
     for (final clients in clientChain) {
       try {
         final manifest = await _yt.videos.streamsClient.getManifest(
@@ -271,6 +312,112 @@ class YouTubeMusicProvider implements MusicProvider {
       }
     }
     throw lastError ?? StateError('Failed to resolve YouTube stream: $trackId');
+  }
+
+  Future<StreamTiers?> _resolveViaInnerTubeIos(
+    String trackId, {
+    String? poToken,
+    String? cookie,
+  }) async {
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      'User-Agent': _iosUserAgent,
+      'X-YouTube-Client-Name': '5',
+      'X-YouTube-Client-Version': _iosClientVersion,
+      if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
+    };
+    final payload = <String, dynamic>{
+      'videoId': trackId,
+      'context': {
+        'client': {
+          'clientName': 'IOS',
+          'clientVersion': _iosClientVersion,
+          'deviceMake': 'Apple',
+          'deviceModel': 'iPhone16,2',
+          'osName': 'iPhone',
+          'osVersion': '18.3.2.22D82',
+          'hl': 'en',
+          'gl': 'US',
+        },
+      },
+      if (poToken != null && poToken.isNotEmpty)
+        'serviceIntegrityDimensions': {'poToken': poToken},
+      'contentCheckOk': true,
+      'racyCheckOk': true,
+    };
+    final resp = await _http
+        .post(
+          Uri.parse(
+            'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+          ),
+          headers: headers,
+          body: jsonEncode(payload),
+        )
+        .timeout(const Duration(seconds: 8));
+
+    if (resp.statusCode != 200) return null;
+    final data = jsonDecode(resp.body) as Map<String, dynamic>;
+    final status = data['playabilityStatus']?['status'] as String?;
+    if (status != 'OK') return null;
+
+    final streaming = data['streamingData'] as Map<String, dynamic>?;
+    final adaptive = (streaming?['adaptiveFormats'] as List<dynamic>?) ?? const [];
+    final audioFormats = <Map<String, dynamic>>[];
+    for (final item in adaptive) {
+      if (item is! Map<String, dynamic>) continue;
+      final mime = item['mimeType']?.toString().toLowerCase() ?? '';
+      final urlStr = item['url']?.toString() ?? '';
+      if (!mime.startsWith('audio/') || urlStr.isEmpty) continue;
+      final uri = Uri.tryParse(urlStr);
+      if (uri == null || !uri.hasScheme || uri.host.isEmpty) continue;
+      audioFormats.add(item);
+    }
+    if (audioFormats.isEmpty) return null;
+
+    List<Map<String, dynamic>> candidates;
+    if (Platform.isIOS) {
+      final mp4Only = audioFormats
+          .where((f) => (f['mimeType']?.toString().toLowerCase() ?? '').contains('audio/mp4'))
+          .toList();
+      candidates = mp4Only.isNotEmpty ? mp4Only : audioFormats;
+    } else {
+      candidates = audioFormats;
+    }
+
+    candidates.sort((a, b) {
+      final ba = (a['bitrate'] as num?)?.toInt() ?? 0;
+      final bb = (b['bitrate'] as num?)?.toInt() ?? 0;
+      return ba.compareTo(bb);
+    });
+
+    final rawExpirySec =
+        int.tryParse(streaming?['expiresInSeconds']?.toString() ?? '') ?? 7200;
+    final expirySec = rawExpirySec.clamp(600, 7200);
+    final expiresAt = DateTime.now().add(Duration(seconds: expirySec));
+
+    final infos = candidates.map((f) {
+      final mime = f['mimeType']?.toString().toLowerCase() ?? '';
+      final isMp4 = mime.contains('audio/mp4');
+      final bps = (f['bitrate'] as num?)?.toInt() ?? 128000;
+      var rawUrl = f['url'] as String;
+      if (poToken != null && poToken.isNotEmpty && !rawUrl.contains('pot=')) {
+        rawUrl = '$rawUrl&pot=${Uri.encodeQueryComponent(poToken)}';
+      }
+      return StreamInfo(
+        url: Uri.parse(rawUrl),
+        isHls: false,
+        bitrate: (bps / 1000).round(),
+        container: isMp4 ? 'm4a' : 'webm',
+        codec: isMp4 ? 'AAC' : 'Opus',
+        headers: {
+          'User-Agent': _iosUserAgent,
+          if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
+        },
+        expiresAt: expiresAt,
+      );
+    }).toList();
+
+    return StreamTiers.fromSortedAscending(infos);
   }
 
   Track _videoToTrack(Video video) {

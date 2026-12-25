@@ -7,6 +7,7 @@ import '../../state/providers.dart';
 import '../widgets/add_to_playlist_sheet.dart';
 import '../widgets/f1_widgets.dart';
 import '../widgets/glass_surface.dart';
+import '../widgets/headunit_layout.dart';
 import '../widgets/track_tile.dart';
 
 class SearchScreen extends ConsumerStatefulWidget {
@@ -72,6 +73,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         .toSet();
     final snap = ref.watch(playbackSnapshotProvider).value;
     final history = ref.watch(searchHistoryProvider).value ?? const [];
+    final isHeadunit = HeadunitLayout.isHeadunit(context);
+    final bottomPad = isHeadunit ? 24.0 : 180.0;
 
     return SafeArea(
       bottom: false,
@@ -114,7 +117,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             margin: const EdgeInsets.symmetric(horizontal: 14),
             borderRadius: 10,
             accentStripe: true,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+            padding: EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: isHeadunit ? 8 : 3,
+            ),
             child: Row(
               children: [
                 const Icon(Icons.search_rounded, size: 20),
@@ -219,7 +225,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                       ),
                     )
                   : ListView(
-                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 180),
+                      padding: EdgeInsets.fromLTRB(16, 8, 16, bottomPad),
                       children: [
                         F1SectionHeader(
                           title: 'Recent Searches',
@@ -250,7 +256,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           else
             Expanded(
               child: ListView.builder(
-                padding: const EdgeInsets.only(bottom: 180),
+                padding: EdgeInsets.only(bottom: bottomPad),
                 itemCount: _results.length,
                 itemBuilder: (context, index) {
                   final track = _results[index];
@@ -284,17 +290,21 @@ class _FilterPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isHeadunit = HeadunitLayout.isHeadunit(context);
     final accent = Theme.of(context).colorScheme.primary;
     return Padding(
       padding: const EdgeInsets.only(right: 8),
       child: InkWell(
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: BorderRadius.circular(8),
         onTap: onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          padding: EdgeInsets.symmetric(
+            horizontal: isHeadunit ? 16 : 12,
+            vertical: isHeadunit ? 11 : 6,
+          ),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(7),
+            borderRadius: BorderRadius.circular(8),
             color: selected
                 ? accent
                 : (isDark
@@ -311,7 +321,7 @@ class _FilterPill extends StatelessWidget {
           child: Text(
             label,
             style: TextStyle(
-              fontSize: 11,
+              fontSize: isHeadunit ? 12.5 : 11,
               letterSpacing: 0.8,
               fontWeight: FontWeight.w800,
               color: selected ? Colors.white : null,

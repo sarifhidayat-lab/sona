@@ -106,14 +106,17 @@ class SoundCloudProvider implements MusicProvider {
       final mapped = usable.map((s) {
         final isHls = s.protocol.toLowerCase().contains('hls');
         final isHq = s.quality == sc.Quality.highQuality;
-        final isOpus = s.container.toLowerCase().contains('ogg') ||
-            s.container.toLowerCase().contains('opus');
+        final lowerContainer = s.container.toLowerCase();
+        final isOpus =
+            lowerContainer.contains('ogg') || lowerContainer.contains('opus');
+        final isMp4 =
+            lowerContainer.contains('mp4') || lowerContainer.contains('aac');
         return StreamInfo(
           url: Uri.parse(s.url),
           isHls: isHls,
-          bitrate: isHq ? 256 : (isOpus ? 64 : 128),
-          container: isOpus ? 'opus' : 'mp3',
-          codec: isOpus ? 'Opus' : 'MP3',
+          bitrate: isHq ? 256 : (isMp4 ? 160 : (isOpus ? 64 : 128)),
+          container: isMp4 ? 'm4a' : (isOpus ? 'opus' : 'mp3'),
+          codec: isMp4 ? 'AAC' : (isOpus ? 'Opus' : 'MP3'),
           expiresAt: expiresAt,
         );
       }).toList()

@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/providers.dart';
 import '../widgets/f1_widgets.dart';
+import '../widgets/headunit_layout.dart';
 import 'appearance_screen.dart';
 import 'equalizer_screen.dart';
 
@@ -16,6 +17,7 @@ class SettingsScreen extends ConsumerStatefulWidget {
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String _downloadLocation = '';
   bool _wifiOnlyUpgrade = false;
+  bool _ytSignedIn = false;
 
   @override
   void initState() {
@@ -26,18 +28,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Future<void> _load() async {
     final dm = ref.read(downloadManagerProvider);
     final db = ref.read(databaseServiceProvider);
+    final yt = ref.read(trackResolverProvider).youtube;
     final loc = await dm.getDownloadLocationLabel();
     final wifi = await db.getSetting('upgrade_wifi_only');
+    final ytAuth = await yt.isSignedIn();
     if (!mounted) return;
     setState(() {
       _downloadLocation = loc;
       _wifiOnlyUpgrade = wifi == '1';
+      _ytSignedIn = ytAuth;
     });
   }
 
   @override
   Widget build(BuildContext context) {
-    final drive = ref.watch(trackResolverProvider).googleDrive;
+    final resolver = ref.watch(trackResolverProvider);
+    final drive = resolver.googleDrive;
+    final yt = resolver.youtube;
     final backup = ref.watch(backupServiceProvider);
     final db = ref.watch(databaseServiceProvider);
     final handler = ref.watch(audioHandlerProvider);
@@ -46,10 +53,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final dspState = ref.watch(dspStateProvider).value ?? dsp.state;
     final netTier = ref.watch(networkTierProvider).value;
 
+    final bottomPad = HeadunitLayout.isHeadunit(context) ? 24.0 : 180.0;
     return SafeArea(
       bottom: false,
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(14, 12, 14, 180),
+        padding: EdgeInsets.fromLTRB(14, 12, 14, bottomPad),
         children: [
           const Padding(
             padding: EdgeInsets.fromLTRB(2, 0, 2, 12),
@@ -128,6 +136,32 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                 ),
               ],
+            ),
+          ),
+
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.play_circle_outline_rounded),
+              title: const Text('YouTube Music (WebView Auth)'),
+              subtitle: Text(
+                _ytSignedIn
+                    ? 'Signed in • Cookies & PO Token active for YT playback'
+                    : 'Sign in if YouTube blocks streams or requires age/bot verification.',
+              ),
+              trailing: TextButton(
+                onPressed: () async {
+                  if (_ytSignedIn) {
+                    await yt.signOut();
+                    resolver.clearCache();
+                    if (mounted) setState(() => _ytSignedIn = false);
+                  } else {
+                    final ok = await yt.signIn();
+                    resolver.clearCache();
+                    if (mounted) setState(() => _ytSignedIn = ok);
+                  }
+                },
+                child: Text(_ytSignedIn ? 'Sign out' : 'Sign in'),
+              ),
             ),
           ),
 

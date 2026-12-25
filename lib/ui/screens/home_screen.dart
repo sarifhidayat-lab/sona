@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../models/download_item.dart';
 import '../../state/providers.dart';
 import '../widgets/glass_surface.dart';
+import '../widgets/headunit_cockpit_deck.dart';
+import '../widgets/headunit_layout.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/sona_backdrop.dart';
 import 'downloads_screen.dart';
@@ -33,6 +36,122 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final handler = ref.watch(audioHandlerProvider);
     final snap = ref.watch(playbackSnapshotProvider).value ?? handler.snapshot;
     final appearance = ref.watch(appearanceProvider);
+    final downloads = ref.watch(downloadsProvider).value ?? const [];
+    final activeDownloads = downloads
+        .where((d) =>
+            d.status == DownloadStatus.downloading ||
+            d.status == DownloadStatus.queued)
+        .length;
+    final isHeadunit = HeadunitLayout.isHeadunit(context);
+
+    if (isHeadunit) {
+      return Scaffold(
+        resizeToAvoidBottomInset: false,
+        body: Stack(
+          children: [
+            Positioned.fill(
+              child: SonaBackdrop(
+                config: appearance,
+                artworkUrl: snap.currentTrack?.artworkUrl,
+              ),
+            ),
+            SafeArea(
+              child: Row(
+                children: [
+                  // LEFT: Browse / Search / Library / Offline / Setup
+                  Expanded(
+                    child: IndexedStack(index: _tab, children: _pages),
+                  ),
+                  // CENTER-RIGHT: Persistent RHD Now-Playing Cockpit Deck
+                  SizedBox(
+                    width: HeadunitLayout.deckWidth(context),
+                    child: const Padding(
+                      padding: EdgeInsets.fromLTRB(4, 10, 8, 10),
+                      child: HeadunitCockpitDeck(),
+                    ),
+                  ),
+                  // FAR-RIGHT (closest to RHD driver): Large vertical Driver Rail
+                  SizedBox(
+                    width: HeadunitLayout.driverRailWidth,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(0, 10, 10, 10),
+                      child: GlassSurface(
+                        borderRadius: 14,
+                        showCarbonWeave: true,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 10,
+                        ),
+                        child: LayoutBuilder(
+                          builder: (context, constraints) =>
+                              SingleChildScrollView(
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                minHeight: constraints.maxHeight,
+                              ),
+                              child: Column(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      _RhdRailButton(
+                                        icon: Icons.search_rounded,
+                                        label: 'SEARCH',
+                                        selected: _tab == 0,
+                                        onTap: () => setState(() => _tab = 0),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      _RhdRailButton(
+                                        icon: Icons.library_music_rounded,
+                                        label: 'LIBRARY',
+                                        selected: _tab == 1,
+                                        onTap: () => setState(() => _tab = 1),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      _RhdRailButton(
+                                        icon: Icons.download_rounded,
+                                        label: 'OFFLINE',
+                                        selected: _tab == 2,
+                                        badgeCount: activeDownloads,
+                                        onTap: () => setState(() => _tab = 2),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      _RhdRailButton(
+                                        icon: Icons.tune_rounded,
+                                        label: 'SETUP',
+                                        selected: _tab == 3,
+                                        onTap: () => setState(() => _tab = 3),
+                                      ),
+                                    ],
+                                  ),
+                                  if (snap.currentTrack != null) ...[
+                                    const Divider(height: 16),
+                                    _RhdRailButton(
+                                      icon: Icons.album_rounded,
+                                      label: 'PLAYER',
+                                      selected: false,
+                                      accentHighlight: true,
+                                      onTap: () =>
+                                          NowPlayingScreen.open(context),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
 
     return Scaffold(
       extendBody: true,
@@ -109,6 +228,101 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _RhdRailButton extends StatelessWidget {
+  const _RhdRailButton({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.accentHighlight = false,
+    this.badgeCount = 0,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  final bool accentHighlight;
+  final int badgeCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = Theme.of(context).colorScheme.primary;
+    final color = (selected || accentHighlight)
+        ? accent
+        : Theme.of(context).textTheme.bodyMedium?.color;
+    return SizedBox(
+      width: double.infinity,
+      height: 66,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            color: selected
+                ? accent.withValues(alpha: 0.18)
+                : (accentHighlight
+                    ? accent.withValues(alpha: 0.10)
+                    : Colors.transparent),
+            border: Border(
+              right: BorderSide(
+                color: selected ? accent : Colors.transparent,
+                width: 3.5,
+              ),
+            ),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Icon(icon, size: 26, color: color),
+                  if (badgeCount > 0)
+                    Positioned(
+                      right: -10,
+                      top: -6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          '$badgeCount',
+                          style: const TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w900,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 10,
+                  letterSpacing: 0.8,
+                  fontWeight: selected ? FontWeight.w900 : FontWeight.w700,
+                  color: color,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

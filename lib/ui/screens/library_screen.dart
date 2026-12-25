@@ -7,6 +7,7 @@ import '../../state/providers.dart';
 import '../widgets/add_to_playlist_sheet.dart';
 import '../widgets/f1_widgets.dart';
 import '../widgets/glass_surface.dart';
+import '../widgets/headunit_layout.dart';
 import '../widgets/track_tile.dart';
 import 'playlist_detail_screen.dart';
 
@@ -105,14 +106,17 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14),
-            child: SegmentedButton<int>(
-              segments: const [
-                ButtonSegment(value: 0, label: Text('Favorites')),
-                ButtonSegment(value: 1, label: Text('Playlists')),
-                ButtonSegment(value: 2, label: Text('Recent')),
-              ],
-              selected: {_section},
-              onSelectionChanged: (s) => setState(() => _section = s.first),
+            child: SizedBox(
+              width: double.infinity,
+              child: SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment(value: 0, label: Text('Favorites')),
+                  ButtonSegment(value: 1, label: Text('Playlists')),
+                  ButtonSegment(value: 2, label: Text('Recent')),
+                ],
+                selected: {_section},
+                onSelectionChanged: (s) => setState(() => _section = s.first),
+              ),
             ),
           ),
           const SizedBox(height: 8),
@@ -191,8 +195,9 @@ class _TrackListView extends ConsumerWidget {
     final handler = ref.read(audioHandlerProvider);
     final snap = ref.watch(playbackSnapshotProvider).value;
 
+    final bottomPad = HeadunitLayout.isHeadunit(context) ? 24.0 : 180.0;
     return ListView.builder(
-      padding: const EdgeInsets.only(bottom: 180),
+      padding: EdgeInsets.only(bottom: bottomPad),
       itemCount: tracks.length,
       itemBuilder: (context, index) {
         final track = tracks[index];

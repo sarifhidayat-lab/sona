@@ -181,11 +181,35 @@ class DatabaseService {
 
   Future<void> upsertTrack(Track track) async {
     final db = await database;
-    await db.insert(
-      'tracks',
-      {'track_key': track.key, ...track.toMap()},
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    final map = track.toMap();
+    // Use true SQLite UPSERT (ON CONFLICT DO UPDATE) instead of
+    // ConflictAlgorithm.replace, because INSERT OR REPLACE deletes the old row
+    // first and triggers ON DELETE CASCADE on downloads/favorites/playlists/history.
+    await db.rawInsert('''
+      INSERT INTO tracks (
+        track_key, id, source, title, artist, album, duration_ms, artwork_url, source_url
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(track_key) DO UPDATE SET
+        title = excluded.title,
+        artist = excluded.artist,
+        album = COALESCE(excluded.album, tracks.album),
+        duration_ms = CASE
+          WHEN excluded.duration_ms > 0 THEN excluded.duration_ms
+          ELSE tracks.duration_ms
+        END,
+        artwork_url = COALESCE(excluded.artwork_url, tracks.artwork_url),
+        source_url = excluded.source_url
+    ''', [
+      track.key,
+      map['id'],
+      map['source'],
+      map['title'],
+      map['artist'],
+      map['album'],
+      map['duration_ms'],
+      map['artwork_url'],
+      map['source_url'],
+    ]);
   }
 
   // ---- Favorites ----

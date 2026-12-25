@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -52,7 +54,9 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
         ],
       ),
     );
-    controller.dispose();
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 350), controller.dispose),
+    );
     if (name != null && name.isNotEmpty) {
       await ref.read(databaseServiceProvider).createPlaylist(name);
     }
@@ -269,7 +273,9 @@ class _PlaylistsView extends ConsumerWidget {
         ],
       ),
     );
-    controller.dispose();
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 350), controller.dispose),
+    );
     if (next != null && next.isNotEmpty) {
       await ref.read(databaseServiceProvider).renamePlaylist(pl.id, next);
     }

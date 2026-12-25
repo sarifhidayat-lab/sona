@@ -5,6 +5,8 @@ import WidgetKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var homeWidgetChannel: FlutterMethodChannel?
+  private var ytExtractorChannel: FlutterMethodChannel?
+  private var poTokenGenerator: PoTokenGenerator?
   private var pendingWidgetAction: String?
 
   override func application(
@@ -68,6 +70,43 @@ import WidgetKit
         let action = self?.pendingWidgetAction
         self?.pendingWidgetAction = nil
         result(action)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    let ytChannel = FlutterMethodChannel(
+      name: "com.local.sona/yt_extractor",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    ytExtractorChannel = ytChannel
+    let generator = PoTokenGenerator()
+    poTokenGenerator = generator
+    ytChannel.setMethodCallHandler { [weak self] call, result in
+      guard let gen = self?.poTokenGenerator else {
+        result(nil)
+        return
+      }
+      switch call.method {
+      case "prewarmPoToken":
+        gen.prewarm()
+        result(true)
+      case "getPoToken":
+        let args = call.arguments as? [String: Any]
+        let videoId = (args?["videoId"] as? String) ?? ""
+        let includeCookies = (args?["includeCookies"] as? Bool) ?? false
+        if videoId.isEmpty {
+          result(nil)
+        } else {
+          gen.getPoToken(videoId: videoId, includeCookies: includeCookies) { bundle in
+            result(bundle)
+          }
+        }
+      case "invalidatePoToken":
+        gen.invalidate()
+        result(true)
+      case "isSignedIn":
+        result(false)
       default:
         result(FlutterMethodNotImplemented)
       }

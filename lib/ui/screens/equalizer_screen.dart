@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -38,7 +40,9 @@ class EqualizerScreen extends ConsumerWidget {
         ],
       ),
     );
-    controller.dispose();
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 350), controller.dispose),
+    );
     if (name != null && name.isNotEmpty) {
       await ref.read(dspServiceProvider).saveCustomPreset(name);
     }

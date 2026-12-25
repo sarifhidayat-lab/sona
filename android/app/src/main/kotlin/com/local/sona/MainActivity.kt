@@ -21,6 +21,7 @@ class MainActivity : AudioServiceActivity() {
     private val ytRecorderChannelName = "com.local.sona/yt_recorder"
     private var homeWidgetChannel: MethodChannel? = null
     private var ytExtractor: YouTubeWebViewExtractor? = null
+    private var poTokenGenerator: PoTokenGenerator? = null
     private var pendingWidgetAction: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -129,6 +130,7 @@ class MainActivity : AudioServiceActivity() {
             ytExtractorChannelName
         )
         ytExtractor = YouTubeWebViewExtractor(this, ytChannel)
+        poTokenGenerator = PoTokenGenerator(this)
         ytChannel.setMethodCallHandler { call, result ->
             val extractor = ytExtractor
             if (extractor == null) {
@@ -136,6 +138,26 @@ class MainActivity : AudioServiceActivity() {
                 return@setMethodCallHandler
             }
             when (call.method) {
+                "prewarmPoToken" -> {
+                    poTokenGenerator?.prewarm()
+                    result.success(true)
+                }
+                "getPoToken" -> {
+                    val videoId = call.argument<String>("videoId") ?: ""
+                    val includeCookies = call.argument<Boolean>("includeCookies") ?: false
+                    val gen = poTokenGenerator
+                    if (videoId.isEmpty() || gen == null) {
+                        result.success(null)
+                    } else {
+                        gen.getPoToken(videoId, includeCookies) { bundle ->
+                            result.success(bundle)
+                        }
+                    }
+                }
+                "invalidatePoToken" -> {
+                    poTokenGenerator?.invalidate()
+                    result.success(true)
+                }
                 "ytLoad" -> {
                     val videoId = call.argument<String>("videoId") ?: ""
                     val play = call.argument<Boolean>("play") ?: true
@@ -162,9 +184,15 @@ class MainActivity : AudioServiceActivity() {
                     val rate = (call.argument<Number>("rate"))?.toDouble() ?: 1.0
                     extractor.setRate(rate, result)
                 }
-                "openSignIn" -> extractor.openSignIn(result)
+                "openSignIn" -> {
+                    poTokenGenerator?.invalidate()
+                    extractor.openSignIn(result)
+                }
                 "isSignedIn" -> result.success(extractor.isSignedIn())
-                "signOut" -> extractor.signOut(result)
+                "signOut" -> {
+                    poTokenGenerator?.invalidate()
+                    extractor.signOut(result)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -202,6 +230,8 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun onDestroy() {
+        poTokenGenerator?.dispose()
+        poTokenGenerator = null
         ytExtractor?.dispose()
         ytExtractor = null
         super.onDestroy()

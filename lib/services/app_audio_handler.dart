@@ -11,6 +11,7 @@ import '../core/shuffle_order.dart';
 import '../models/download_item.dart';
 import '../models/stream_info.dart';
 import '../models/track.dart';
+import '../models/yt_engine_mode.dart';
 import 'database_service.dart';
 import 'download_manager.dart';
 import 'dsp_service.dart';
@@ -133,6 +134,16 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   StreamTiers? _currentTiers;
   QualityTier _currentTier = QualityTier.high;
   bool _playingOffline = false;
+  YouTubeEngineMode _ytEngineMode = YouTubeEngineMode.auto;
+  String? _ytFallbackAttemptedKey;
+
+  YouTubeEngineMode get ytEngineMode => _ytEngineMode;
+
+  Future<void> setYouTubeEngineMode(YouTubeEngineMode mode) async {
+    _ytEngineMode = mode;
+    await _db.setSetting(YouTubeEngineMode.settingKey, mode.storageValue);
+    _emitSnapshot();
+  }
   String _activeQualityLabel = '';
   String? _lastError;
   bool _isSwitching = false;
@@ -235,6 +246,8 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _crossfadeSeconds = int.tryParse(cf ?? '0')?.clamp(0, 12) ?? 0;
     final speed = await _db.getSetting('playback_speed');
     _playbackSpeed = (double.tryParse(speed ?? '1.0') ?? 1.0).clamp(0.5, 2.0);
+    final engineRaw = await _db.getSetting(YouTubeEngineMode.settingKey);
+    _ytEngineMode = YouTubeEngineMode.fromStorage(engineRaw);
     _applyAudioOnlyProps(_primary);
     await _primary.setRate(_playbackSpeed);
     await restoreSession();
@@ -340,6 +353,22 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         unawaited(_applyAfChain(_primary, ''));
         if (_secondary != null) unawaited(_applyAfChain(_secondary!, ''));
         unawaited(_loadAndPlayCurrent(seekTo: _position));
+        return;
+      }
+      final track = currentTrack;
+      if (Platform.isAndroid &&
+          track != null &&
+          track.source == MusicSource.youtubeMusic &&
+          !_playingOffline &&
+          !_usingYtWebView &&
+          _ytEngineMode == YouTubeEngineMode.auto &&
+          _ytFallbackAttemptedKey != track.key) {
+        _ytFallbackAttemptedKey = track.key;
+        debugPrint(
+          '[Sona/play] Direct YT stream failed mid-playback ($msg); '
+          'falling back to WebView at ${_position.inSeconds}s',
+        );
+        unawaited(_startYtWebViewPlayback(track, seekTo: _position));
         return;
       }
       _lastError = msg;
@@ -876,6 +905,35 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     return mk.Media(info.url.toString(), httpHeaders: info.headers);
   }
 
+  Future<void> _startYtWebViewPlayback(Track track, {Duration? seekTo}) async {
+    await _primary.pause();
+    _usingYtWebView = true;
+    _ytEndedHandled = false;
+    _playingOffline = false;
+    _currentTiers = null;
+    _lastError = null;
+    _isBuffering = true;
+    _position = seekTo ?? Duration.zero;
+    _duration = track.duration;
+    _activeQualityLabel = 'YT Audio • WebView';
+    _emitSnapshot();
+
+    await _ytPlayerChannel.invokeMethod('ytLoad', {
+      'videoId': track.id,
+      'play': true,
+      'volume': _isMuted ? 0.0 : _volume,
+      'rate': _playbackSpeed,
+    });
+    if (seekTo != null && seekTo > Duration.zero) {
+      await _ytPlayerChannel.invokeMethod(
+        'ytSeek',
+        {'positionMs': seekTo.inMilliseconds},
+      );
+    }
+    _persistSession(force: true);
+    unawaited(_db.recordHistory(track));
+  }
+
   Future<void> _loadAndPlayCurrent({Duration? seekTo}) async {
     final track = currentTrack;
     if (track == null) return;
@@ -884,47 +942,28 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _isSwitching = true;
     _hasLoadedCurrentInPlayer = true;
     _pendingRestorePosition = null;
+    _ytFallbackAttemptedKey = null;
     _networkMonitor.notifySeekOrSwitch();
     _downloadManager.setCurrentlyPlayingTrack(track.key);
     _syncMediaItem();
     _emitSnapshot();
 
-    try {
-      // On Android, online YouTube Music tracks play through our native
-      // Chromium WebView engine (handles SABR + BotGuard PO Tokens natively).
-      if (Platform.isAndroid && track.source == MusicSource.youtubeMusic) {
-        final dl = await _db.getDownload(track.key);
-        final hasOffline = dl != null &&
-            dl.status == DownloadStatus.completed &&
-            _offlinePath(dl) != null;
-        if (!hasOffline) {
-          await _primary.pause();
-          _usingYtWebView = true;
-          _ytEndedHandled = false;
-          _playingOffline = false;
-          _currentTiers = null;
-          _isBuffering = true;
-          _position = seekTo ?? Duration.zero;
-          _duration = track.duration;
-          _activeQualityLabel = 'YT Audio • WebView';
-          _emitSnapshot();
+    var hasOffline = false;
+    if (Platform.isAndroid && track.source == MusicSource.youtubeMusic) {
+      final dl = await _db.getDownload(track.key);
+      hasOffline = dl != null &&
+          dl.status == DownloadStatus.completed &&
+          _offlinePath(dl) != null;
+    }
 
-          await _ytPlayerChannel.invokeMethod('ytLoad', {
-            'videoId': track.id,
-            'play': true,
-            'volume': _isMuted ? 0.0 : _volume,
-            'rate': _playbackSpeed,
-          });
-          if (seekTo != null && seekTo > Duration.zero) {
-            await _ytPlayerChannel.invokeMethod(
-              'ytSeek',
-              {'positionMs': seekTo.inMilliseconds},
-            );
-          }
-          _persistSession(force: true);
-          unawaited(_db.recordHistory(track));
-          return;
-        }
+    try {
+      // If user explicitly forced WebView on Android for online YT Music:
+      if (Platform.isAndroid &&
+          track.source == MusicSource.youtubeMusic &&
+          !hasOffline &&
+          _ytEngineMode == YouTubeEngineMode.webView) {
+        await _startYtWebViewPlayback(track, seekTo: seekTo);
+        return;
       }
 
       if (_usingYtWebView) {
@@ -952,11 +991,31 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _persistSession(force: true);
       unawaited(_db.recordHistory(track));
     } catch (e, st) {
-      // No automatic SoundCloud fallback: surface the error cleanly so the user
-      // can tap Retry or manually Switch Source.
-      debugPrint('[Sona/play ERROR] ${track.source.name} (${track.id}): $e\n$st');
-      _lastError = e.toString();
-      _activeQualityLabel = 'Unavailable';
+      // On Android in Auto mode, seamlessly fall back to the WebView YouTube
+      // engine if Direct InnerTube + PO Token fails (403 / SABR-only / timeout).
+      if (Platform.isAndroid &&
+          track.source == MusicSource.youtubeMusic &&
+          !hasOffline &&
+          _ytEngineMode == YouTubeEngineMode.auto &&
+          _ytFallbackAttemptedKey != track.key) {
+        _ytFallbackAttemptedKey = track.key;
+        debugPrint(
+          '[Sona/play] Direct YT failed ($e); falling back to WebView engine',
+        );
+        try {
+          await _startYtWebViewPlayback(track, seekTo: seekTo);
+          return;
+        } catch (wvErr) {
+          _lastError = wvErr.toString();
+          _activeQualityLabel = 'Unavailable';
+        }
+      } else {
+        // No automatic SoundCloud fallback: surface the error cleanly so the
+        // user can tap Retry or manually Switch Source.
+        debugPrint('[Sona/play ERROR] ${track.source.name} (${track.id}): $e\n$st');
+        _lastError = e.toString();
+        _activeQualityLabel = 'Unavailable';
+      }
     } finally {
       _isSwitching = false;
       _emitSnapshot();

@@ -11,6 +11,7 @@ import '../core/filename_sanitizer.dart';
 import '../models/download_item.dart';
 import '../models/stream_info.dart';
 import '../models/track.dart';
+import '../models/yt_engine_mode.dart';
 import 'database_service.dart';
 import 'network_quality_monitor.dart';
 import 'track_resolver.dart';
@@ -326,11 +327,18 @@ class DownloadManager {
     await _db.upsertDownload(current);
     _emit(force: true);
 
+    final ytMode = YouTubeEngineMode.fromStorage(
+      await _db.getSetting(YouTubeEngineMode.settingKey),
+    );
+    File? tempPartFile;
+    Directory? tempChunksDir;
+
     try {
-      // On Android, YouTube Music tracks use silent background WebView
-      // MediaRecorder (Opus .webm) so downloads work despite SABR / 403.
+      // If user forced WebView on Android, use silent background WebView
+      // MSE recording directly.
       if (Platform.isAndroid &&
-          current.track.source == MusicSource.youtubeMusic) {
+          current.track.source == MusicSource.youtubeMusic &&
+          ytMode == YouTubeEngineMode.webView) {
         await _runYouTubeWebViewRecording(current);
         return;
       }
@@ -356,6 +364,8 @@ class DownloadManager {
       final targetPath = p.join(tempDir.path, filename);
       final partFile = File('$targetPath.part');
       final chunksDir = Directory('$targetPath.chunks');
+      tempPartFile = partFile;
+      tempChunksDir = chunksDir;
       final isUpgrade = initial.filePath != null || initial.mediaUri != null;
 
       var totalBytes = 0;
@@ -451,10 +461,32 @@ class DownloadManager {
     } catch (e) {
       if (_canceledKeys.contains(key) || _pausedKeys.contains(key)) return;
       debugPrint('[Sona/download ERROR] $key: $e');
+
+      // On Android in Auto mode, clean up partial temp files and fall back to
+      // silent WebView MSE recording when direct HTTP download fails.
+      if (Platform.isAndroid &&
+          current.track.source == MusicSource.youtubeMusic &&
+          ytMode == YouTubeEngineMode.auto) {
+        try {
+          if (tempPartFile != null && await tempPartFile.exists()) {
+            await tempPartFile.delete();
+          }
+          if (tempChunksDir != null && await tempChunksDir.exists()) {
+            await tempChunksDir.delete(recursive: true);
+          }
+        } catch (_) {}
+        debugPrint(
+          '[Sona/download] Direct YT download failed ($e); '
+          'falling back to WebView MSE recorder',
+        );
+        await _runYouTubeWebViewRecording(current);
+        return;
+      }
+
       final rawErr = e.toString();
       final friendlyError = (current.track.source == MusicSource.youtubeMusic &&
               rawErr.contains('403'))
-          ? 'YouTube blocked direct download (403). Switch source to SoundCloud to save offline.'
+          ? 'YouTube blocked direct download (403). Switch to Auto/WebView in Settings or use SoundCloud.'
           : rawErr;
       current = current.copyWith(
         status: DownloadStatus.failed,

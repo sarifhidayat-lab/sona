@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -11,13 +12,49 @@ import '../models/stream_info.dart';
 import '../models/track.dart';
 import 'music_provider.dart';
 
+class PoTokenBundle {
+  const PoTokenBundle({
+    required this.gvsPoToken,
+    required this.playerPoToken,
+    required this.visitorData,
+    this.cookie = '',
+  });
+
+  final String gvsPoToken;
+  final String playerPoToken;
+  final String visitorData;
+  final String cookie;
+
+  bool get hasTokens =>
+      gvsPoToken.isNotEmpty && playerPoToken.isNotEmpty && visitorData.isNotEmpty;
+}
+
+typedef PoTokenFetcher = Future<PoTokenBundle?> Function(
+  String videoId, {
+  required bool includeCookies,
+});
+
+typedef PoTokenInvalidator = Future<void> Function();
+
 class YouTubeMusicProvider implements MusicProvider {
-  YouTubeMusicProvider({YoutubeExplode? client, http.Client? httpClient})
-      : _yt = client ?? YoutubeExplode(),
-        _http = httpClient ?? http.Client();
+  YouTubeMusicProvider({
+    YoutubeExplode? client,
+    http.Client? httpClient,
+    PoTokenFetcher? poTokenFetcher,
+    PoTokenInvalidator? poTokenInvalidator,
+    bool enableStreamProbe = true,
+  })  : _yt = client ?? YoutubeExplode(),
+        _http = httpClient ?? http.Client(),
+        _poTokenFetcher = poTokenFetcher,
+        _poTokenInvalidator = poTokenInvalidator,
+        _enableStreamProbe = enableStreamProbe;
 
   final YoutubeExplode _yt;
   final http.Client _http;
+  final PoTokenFetcher? _poTokenFetcher;
+  final PoTokenInvalidator? _poTokenInvalidator;
+  final bool _enableStreamProbe;
+  bool _prewarmRequested = false;
 
   static const int maxPlaylistImport = 150;
   static const MethodChannel _extractorChannel =
@@ -25,6 +62,80 @@ class YouTubeMusicProvider implements MusicProvider {
   static const String _iosClientVersion = '20.10.4';
   static const String _iosUserAgent =
       'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+  static const String _androidVrClientVersion = '1.61.48';
+  static const String _androidVrUserAgent =
+      'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+  static const String _mwebClientVersion = '2.20250201.01.00';
+  static const String _mwebUserAgent =
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36';
+
+  /// Lazily warms up the native BotGuard WebView/WKWebView minter once per
+  /// session on the first YouTube Music interaction (search, play, or download).
+  void prewarmPoToken() {
+    if (_prewarmRequested) return;
+    if (_poTokenFetcher != null) return;
+    if (!Platform.isAndroid && !Platform.isIOS) return;
+    _prewarmRequested = true;
+    unawaited(() async {
+      try {
+        await _extractorChannel.invokeMethod<bool>('prewarmPoToken');
+      } catch (_) {
+        // Safe no-op in tests or unsupported platforms.
+      }
+    }());
+  }
+
+  Future<PoTokenBundle?> _fetchPoTokenBundle(
+    String videoId, {
+    required bool includeCookies,
+  }) async {
+    if (_poTokenFetcher != null) {
+      return _poTokenFetcher(videoId, includeCookies: includeCookies);
+    }
+    if (!Platform.isAndroid && !Platform.isIOS) return null;
+    try {
+      final raw = await _extractorChannel.invokeMapMethod<String, dynamic>(
+        'getPoToken',
+        {
+          'videoId': videoId,
+          'includeCookies': includeCookies,
+        },
+      ).timeout(const Duration(seconds: 7));
+      if (raw == null) return null;
+      final bundle = PoTokenBundle(
+        gvsPoToken: (raw['gvsPoToken'] ?? '').toString(),
+        playerPoToken: (raw['playerPoToken'] ?? '').toString(),
+        visitorData: (raw['visitorData'] ?? '').toString(),
+        cookie: (raw['cookie'] ?? '').toString(),
+      );
+      return bundle.hasTokens ? bundle : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _invalidatePoToken() async {
+    if (_poTokenInvalidator != null) {
+      await _poTokenInvalidator();
+      return;
+    }
+    if (!Platform.isAndroid && !Platform.isIOS) return;
+    try {
+      await _extractorChannel.invokeMethod<bool>('invalidatePoToken');
+    } catch (_) {}
+  }
+
+  /// Appends `&pot=<poToken>` (or `?pot=...`) cleanly without duplicating.
+  static String appendPotParam(String rawUrl, String poToken) {
+    if (poToken.isEmpty) return rawUrl;
+    final uri = Uri.tryParse(rawUrl);
+    if (uri != null && uri.queryParameters.containsKey('pot')) {
+      return rawUrl;
+    }
+    final sep = rawUrl.contains('?') ? '&' : '?';
+    return '$rawUrl${sep}pot=${Uri.encodeQueryComponent(poToken)}';
+  }
 
   Future<bool> isSignedIn() async {
     if (!Platform.isAndroid) return false;
@@ -67,6 +178,7 @@ class YouTubeMusicProvider implements MusicProvider {
   /// YouTube search if InnerTube returns no results or fails.
   @override
   Future<List<Track>> search(String query, {int limit = 20}) async {
+    prewarmPoToken();
     try {
       final ytmTracks = await _searchInnerTubeSongs(query, limit: limit);
       if (ytmTracks.isNotEmpty) return ytmTracks;
@@ -245,21 +357,41 @@ class YouTubeMusicProvider implements MusicProvider {
     return [_videoToTrack(video)];
   }
 
-  /// Resolves audio-only stream tiers via direct InnerTube `IOS` first,
-  /// falling back to the `youtube_explode_dart` multi-client chain.
+  /// Resolves audio-only stream tiers using a two-pass InnerTube pipeline:
+  /// - Pass 1 (Anonymous): ANDROID_VR -> IOS -> MWEB (with Web BotGuard PO Token)
+  ///   -> youtube_explode_dart, verified with a fast `Range: bytes=0-1` probe.
+  /// - Pass 2 (Escalation on 403 / LOGIN_REQUIRED): invalidates cached PO token
+  ///   once and retries with signed-in cookies (if available) + fresh PO token.
   @override
   Future<StreamTiers> resolveStreamTiers(String trackId) async {
+    prewarmPoToken();
     Object? lastError;
 
-    // 1. Direct InnerTube IOS player API.
-    try {
-      final tiers = await _resolveViaInnerTubeIos(trackId);
-      if (tiers != null) return tiers;
-    } catch (e) {
-      lastError = e;
+    // Pass 1: Anonymous (visitorData + BotGuard PO Token, no cookies).
+    final anonBundle = await _fetchPoTokenBundle(trackId, includeCookies: false);
+    final pass1 = await _tryDirectClients(
+      trackId,
+      bundle: anonBundle,
+      includeCookie: false,
+    );
+    if (pass1.tiers != null) return pass1.tiers!;
+    lastError = pass1.error;
+
+    // Pass 2: Invalidate PO token once and escalate to signed-in cookies if
+    // Pass 1 hit 403, LOGIN_REQUIRED, or failed completely.
+    await _invalidatePoToken();
+    final retryBundle = await _fetchPoTokenBundle(trackId, includeCookies: true);
+    if (retryBundle != null) {
+      final pass2 = await _tryDirectClients(
+        trackId,
+        bundle: retryBundle,
+        includeCookie: retryBundle.cookie.isNotEmpty,
+      );
+      if (pass2.tiers != null) return pass2.tiers!;
+      lastError = pass2.error ?? lastError;
     }
 
-    // 2. Fallback to youtube_explode_dart client chain.
+    // Final fallback: youtube_explode_dart multi-client chain.
     final clientChain = <List<YoutubeApiClient>>[
       [YoutubeApiClient.androidVr],
       [YoutubeApiClient.tv],
@@ -306,7 +438,11 @@ class YouTubeMusicProvider implements MusicProvider {
           );
         }).toList();
 
-        return StreamTiers.fromSortedAscending(infos);
+        final tiers = StreamTiers.fromSortedAscending(infos);
+        if (await _probeTiersReachable(tiers)) {
+          return tiers;
+        }
+        lastError = HttpException('Stream probe failed (403) for $trackId');
       } catch (e) {
         lastError = e;
       }
@@ -314,9 +450,124 @@ class YouTubeMusicProvider implements MusicProvider {
     throw lastError ?? StateError('Failed to resolve YouTube stream: $trackId');
   }
 
+  Future<({StreamTiers? tiers, Object? error})> _tryDirectClients(
+    String trackId, {
+    required PoTokenBundle? bundle,
+    required bool includeCookie,
+  }) async {
+    Object? lastError;
+    final cookie = includeCookie ? bundle?.cookie : null;
+    final visitorData = bundle?.visitorData;
+
+    final attempts = <Future<StreamTiers?> Function()>[
+      // 1. ANDROID_VR: clean direct audio URLs, pairs well with visitorData.
+      () => _resolveViaInnerTubeAndroidVr(
+            trackId,
+            visitorData: visitorData,
+            cookie: cookie,
+          ),
+      // 2. IOS: clean direct audio URLs (no mismatched Web PO token).
+      () => _resolveViaInnerTubeIos(
+            trackId,
+            visitorData: visitorData,
+            cookie: cookie,
+          ),
+      // 3. MWEB: native target for Web BotGuard PO Token + &pot= parameter.
+      if (bundle != null && bundle.hasTokens)
+        () => _resolveViaInnerTubeMweb(
+              trackId,
+              bundle: bundle,
+              cookie: cookie,
+            ),
+    ];
+
+    for (final attempt in attempts) {
+      try {
+        final tiers = await attempt();
+        if (tiers == null) continue;
+        if (await _probeTiersReachable(tiers)) {
+          return (tiers: tiers, error: null);
+        }
+        lastError = HttpException('Direct stream probe returned 403 for $trackId');
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    return (tiers: null, error: lastError);
+  }
+
+  Future<bool> _probeTiersReachable(StreamTiers tiers) async {
+    if (!_enableStreamProbe) return true;
+    final info = tiers.high;
+    try {
+      final req = http.Request('GET', info.url);
+      if (info.headers != null && info.headers!.isNotEmpty) {
+        req.headers.addAll(info.headers!);
+      }
+      req.headers['Range'] = 'bytes=0-1';
+      final resp = await _http.send(req).timeout(const Duration(seconds: 3));
+      // Drain quickly without pulling the body.
+      await resp.stream.take(1).drain<void>();
+      if (resp.statusCode == 200 || resp.statusCode == 206) {
+        return true;
+      }
+      debugPrint(
+        '[Sona/YT] Stream probe rejected (${resp.statusCode}) for ${info.url.host}',
+      );
+      return false;
+    } catch (e) {
+      debugPrint('[Sona/YT] Stream probe error: $e');
+      return false;
+    }
+  }
+
+  Future<StreamTiers?> _resolveViaInnerTubeAndroidVr(
+    String trackId, {
+    String? visitorData,
+    String? cookie,
+  }) async {
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      'User-Agent': _androidVrUserAgent,
+      'X-YouTube-Client-Name': '28',
+      'X-YouTube-Client-Version': _androidVrClientVersion,
+      if (visitorData != null && visitorData.isNotEmpty)
+        'X-Goog-Visitor-Id': visitorData,
+      if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
+    };
+    final payload = <String, dynamic>{
+      'videoId': trackId,
+      'context': {
+        'client': {
+          'clientName': 'ANDROID_VR',
+          'clientVersion': _androidVrClientVersion,
+          'deviceMake': 'Oculus',
+          'deviceModel': 'Quest 3',
+          'androidSdkVersion': 32,
+          'osName': 'Android',
+          'osVersion': '12L',
+          'hl': 'en',
+          'gl': 'US',
+          if (visitorData != null && visitorData.isNotEmpty)
+            'visitorData': visitorData,
+        },
+      },
+      'contentCheckOk': true,
+      'racyCheckOk': true,
+    };
+    return _postPlayerAndParse(
+      headers: headers,
+      payload: payload,
+      streamHeaders: {
+        'User-Agent': _androidVrUserAgent,
+        if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
+      },
+    );
+  }
+
   Future<StreamTiers?> _resolveViaInnerTubeIos(
     String trackId, {
-    String? poToken,
+    String? visitorData,
     String? cookie,
   }) async {
     final headers = <String, String>{
@@ -324,6 +575,8 @@ class YouTubeMusicProvider implements MusicProvider {
       'User-Agent': _iosUserAgent,
       'X-YouTube-Client-Name': '5',
       'X-YouTube-Client-Version': _iosClientVersion,
+      if (visitorData != null && visitorData.isNotEmpty)
+        'X-Goog-Visitor-Id': visitorData,
       if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
     };
     final payload = <String, dynamic>{
@@ -338,13 +591,74 @@ class YouTubeMusicProvider implements MusicProvider {
           'osVersion': '18.3.2.22D82',
           'hl': 'en',
           'gl': 'US',
+          if (visitorData != null && visitorData.isNotEmpty)
+            'visitorData': visitorData,
         },
       },
-      if (poToken != null && poToken.isNotEmpty)
-        'serviceIntegrityDimensions': {'poToken': poToken},
       'contentCheckOk': true,
       'racyCheckOk': true,
     };
+    return _postPlayerAndParse(
+      headers: headers,
+      payload: payload,
+      streamHeaders: {
+        'User-Agent': _iosUserAgent,
+        if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
+      },
+    );
+  }
+
+  Future<StreamTiers?> _resolveViaInnerTubeMweb(
+    String trackId, {
+    required PoTokenBundle bundle,
+    String? cookie,
+  }) async {
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      'User-Agent': _mwebUserAgent,
+      'Origin': 'https://m.youtube.com',
+      'Referer': 'https://m.youtube.com/',
+      'X-YouTube-Client-Name': '2',
+      'X-YouTube-Client-Version': _mwebClientVersion,
+      'X-Goog-Visitor-Id': bundle.visitorData,
+      if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
+    };
+    final payload = <String, dynamic>{
+      'videoId': trackId,
+      'context': {
+        'client': {
+          'clientName': 'MWEB',
+          'clientVersion': _mwebClientVersion,
+          'hl': 'en',
+          'gl': 'US',
+          'visitorData': bundle.visitorData,
+        },
+      },
+      'serviceIntegrityDimensions': {
+        'poToken': bundle.playerPoToken,
+      },
+      'contentCheckOk': true,
+      'racyCheckOk': true,
+    };
+    return _postPlayerAndParse(
+      headers: headers,
+      payload: payload,
+      gvsPoToken: bundle.gvsPoToken,
+      streamHeaders: {
+        'User-Agent': _mwebUserAgent,
+        'Origin': 'https://m.youtube.com',
+        'Referer': 'https://m.youtube.com/',
+        if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
+      },
+    );
+  }
+
+  Future<StreamTiers?> _postPlayerAndParse({
+    required Map<String, String> headers,
+    required Map<String, dynamic> payload,
+    required Map<String, String> streamHeaders,
+    String? gvsPoToken,
+  }) async {
     final resp = await _http
         .post(
           Uri.parse(
@@ -400,8 +714,8 @@ class YouTubeMusicProvider implements MusicProvider {
       final isMp4 = mime.contains('audio/mp4');
       final bps = (f['bitrate'] as num?)?.toInt() ?? 128000;
       var rawUrl = f['url'] as String;
-      if (poToken != null && poToken.isNotEmpty && !rawUrl.contains('pot=')) {
-        rawUrl = '$rawUrl&pot=${Uri.encodeQueryComponent(poToken)}';
+      if (gvsPoToken != null && gvsPoToken.isNotEmpty) {
+        rawUrl = appendPotParam(rawUrl, gvsPoToken);
       }
       return StreamInfo(
         url: Uri.parse(rawUrl),
@@ -409,10 +723,7 @@ class YouTubeMusicProvider implements MusicProvider {
         bitrate: (bps / 1000).round(),
         container: isMp4 ? 'm4a' : 'webm',
         codec: isMp4 ? 'AAC' : 'Opus',
-        headers: {
-          'User-Agent': _iosUserAgent,
-          if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
-        },
+        headers: streamHeaders,
         expiresAt: expiresAt,
       );
     }).toList();

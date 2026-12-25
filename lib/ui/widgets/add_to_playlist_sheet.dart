@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -45,7 +47,9 @@ class AddToPlaylistSheet extends ConsumerWidget {
         ],
       ),
     );
-    controller.dispose();
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 350), controller.dispose),
+    );
     if (name == null || name.isEmpty) return;
 
     final db = ref.read(databaseServiceProvider);

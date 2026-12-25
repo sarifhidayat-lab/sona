@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../models/yt_engine_mode.dart';
 import '../../state/providers.dart';
 import '../widgets/f1_widgets.dart';
 import '../widgets/headunit_layout.dart';
@@ -18,6 +21,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String _downloadLocation = '';
   bool _wifiOnlyUpgrade = false;
   bool _ytSignedIn = false;
+  YouTubeEngineMode _ytEngineMode = YouTubeEngineMode.auto;
 
   @override
   void initState() {
@@ -32,11 +36,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final loc = await dm.getDownloadLocationLabel();
     final wifi = await db.getSetting('upgrade_wifi_only');
     final ytAuth = await yt.isSignedIn();
+    final engineRaw = await db.getSetting(YouTubeEngineMode.settingKey);
     if (!mounted) return;
     setState(() {
       _downloadLocation = loc;
       _wifiOnlyUpgrade = wifi == '1';
       _ytSignedIn = ytAuth;
+      _ytEngineMode = YouTubeEngineMode.fromStorage(engineRaw);
     });
   }
 
@@ -164,6 +170,71 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
             ),
           ),
+
+          if (Platform.isAndroid)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.tune_rounded, size: 20),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'YouTube Playback Engine',
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                _ytEngineMode.description,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<YouTubeEngineMode>(
+                        showSelectedIcon: false,
+                        segments: const [
+                          ButtonSegment(
+                            value: YouTubeEngineMode.auto,
+                            label: Text('Auto'),
+                          ),
+                          ButtonSegment(
+                            value: YouTubeEngineMode.direct,
+                            label: Text('Direct'),
+                          ),
+                          ButtonSegment(
+                            value: YouTubeEngineMode.webView,
+                            label: Text('WebView'),
+                          ),
+                        ],
+                        selected: {_ytEngineMode},
+                        onSelectionChanged: (selection) async {
+                          final next = selection.first;
+                          setState(() => _ytEngineMode = next);
+                          await handler.setYouTubeEngineMode(next);
+                          resolver.clearCache();
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
 
           Card(
             child: ListTile(

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -58,7 +60,9 @@ class _PlaylistDetailScreenState extends ConsumerState<PlaylistDetailScreen> {
         ],
       ),
     );
-    controller.dispose();
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 350), controller.dispose),
+    );
     if (next != null && next.isNotEmpty && next != _name) {
       await ref
           .read(databaseServiceProvider)

@@ -5,6 +5,7 @@ import '../../models/download_item.dart';
 import '../../models/track.dart';
 import '../../state/providers.dart';
 import '../widgets/add_to_playlist_sheet.dart';
+import '../widgets/discovery_feed.dart';
 import '../widgets/f1_widgets.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/headunit_layout.dart';
@@ -73,6 +74,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         .toSet();
     final snap = ref.watch(playbackSnapshotProvider).value;
     final history = ref.watch(searchHistoryProvider).value ?? const [];
+    final playHistory = ref.watch(historyProvider).value ?? const [];
     final isHeadunit = HeadunitLayout.isHeadunit(context);
     final bottomPad = isHeadunit ? 24.0 : 180.0;
 
@@ -214,44 +216,48 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             )
           else if (_results.isEmpty)
             Expanded(
-              child: history.isEmpty
-                  ? const Center(
-                      child: Padding(
-                        padding: EdgeInsets.all(24),
-                        child: Text(
-                          'NO LOGIN REQUIRED.\nSearch YouTube Music & SoundCloud,\nor paste any YT, SoundCloud, or Drive link.',
-                          textAlign: TextAlign.center,
+              child: ListView(
+                padding: EdgeInsets.only(top: 4, bottom: bottomPad),
+                children: [
+                  if (history.isNotEmpty) ...[
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: F1SectionHeader(
+                        title: 'Recent Searches',
+                        trailing: TextButton(
+                          onPressed: () => ref
+                              .read(databaseServiceProvider)
+                              .clearSearchHistory(),
+                          child: const Text('CLEAR'),
                         ),
                       ),
-                    )
-                  : ListView(
-                      padding: EdgeInsets.fromLTRB(16, 8, 16, bottomPad),
-                      children: [
-                        F1SectionHeader(
-                          title: 'Recent Searches',
-                          trailing: TextButton(
-                            onPressed: () => ref
-                                .read(databaseServiceProvider)
-                                .clearSearchHistory(),
-                            child: const Text('CLEAR'),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: history.map((q) {
-                            return InputChip(
-                              label: Text(q),
-                              onPressed: () => _runSearch(q),
-                              onDeleted: () => ref
-                                  .read(databaseServiceProvider)
-                                  .removeSearchQuery(q),
-                            );
-                          }).toList(),
-                        ),
-                      ],
                     ),
+                    const SizedBox(height: 8),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: history.map((q) {
+                          return InputChip(
+                            label: Text(q),
+                            onPressed: () => _runSearch(q),
+                            onDeleted: () => ref
+                                .read(databaseServiceProvider)
+                                .removeSearchQuery(q),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
+                  if (playHistory.isNotEmpty) ...[
+                    LastPlayedStrip(tracks: playHistory),
+                    const SizedBox(height: 4),
+                  ],
+                  const RecommendationsSection(),
+                ],
+              ),
             )
           else
             Expanded(

@@ -221,6 +221,7 @@ class AppAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final platform = player.platform;
     if (platform is mk.NativePlayer) {
       unawaited(platform.setProperty('vid', 'no'));
+      unawaited(platform.setProperty('audio-buffer', '0.5'));
       unawaited(
         platform.setProperty('gapless-audio', _gaplessEnabled ? 'yes' : 'no'),
       );

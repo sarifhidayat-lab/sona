@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../models/visualizer_style.dart';
 import '../../models/yt_engine_mode.dart';
 import '../../state/providers.dart';
 import '../widgets/f1_widgets.dart';
@@ -58,6 +59,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final dsp = ref.watch(dspServiceProvider);
     final dspState = ref.watch(dspStateProvider).value ?? dsp.state;
     final netTier = ref.watch(networkTierProvider).value;
+    final vizStyle = ref.watch(visualizerStyleProvider);
+    final realFft = ref.watch(visualizerRealFftProvider);
 
     final bottomPad = HeadunitLayout.isHeadunit(context) ? 24.0 : 180.0;
     return SafeArea(
@@ -142,6 +145,96 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                 ),
               ],
+            ),
+          ),
+
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.equalizer_rounded, size: 20),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Audio Visualizer',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              vizStyle.description,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: SegmentedButton<VisualizerStyle>(
+                      showSelectedIcon: false,
+                      segments: const [
+                        ButtonSegment(
+                          value: VisualizerStyle.bars,
+                          label: Text('Bars'),
+                        ),
+                        ButtonSegment(
+                          value: VisualizerStyle.wave,
+                          label: Text('Wave'),
+                        ),
+                        ButtonSegment(
+                          value: VisualizerStyle.radial,
+                          label: Text('Halo'),
+                        ),
+                        ButtonSegment(
+                          value: VisualizerStyle.off,
+                          label: Text('Off'),
+                        ),
+                      ],
+                      selected: {vizStyle},
+                      onSelectionChanged: (sel) => ref
+                          .read(visualizerStyleProvider.notifier)
+                          .setStyle(sel.first),
+                    ),
+                  ),
+                  if (Platform.isAndroid) ...[
+                    const SizedBox(height: 6),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Real-time Audio FFT'),
+                      subtitle: const Text(
+                        'Uses Android Visualizer API (requests audio permission; falls back to reactive mode if denied).',
+                      ),
+                      value: realFft,
+                      onChanged: (v) async {
+                        final ok = await ref
+                            .read(visualizerRealFftProvider.notifier)
+                            .setEnabled(v);
+                        if (v && !ok && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                'Real-time FFT unavailable or permission denied — using reactive mode.',
+                              ),
+                            ),
+                          );
+                        }
+                      },
+                    ),
+                  ],
+                ],
+              ),
             ),
           ),
 

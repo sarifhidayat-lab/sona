@@ -2,12 +2,15 @@ import 'package:flutter/material.dart' hide RepeatMode;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/download_item.dart';
+import '../../models/visualizer_style.dart';
 import '../../services/app_audio_handler.dart';
 import '../../state/providers.dart';
 import '../screens/now_playing_screen.dart';
+import 'audio_visualizer.dart';
 import 'f1_widgets.dart';
 import 'glass_surface.dart';
 import 'queue_sheet.dart';
+import 'sona_artwork.dart';
 
 /// Persistent Right-Hand Drive (RHD) Cockpit Now-Playing Deck positioned on the
 /// driver's side of a landscape car headunit. Features oversized (>=56dp)
@@ -180,6 +183,15 @@ class _HeadunitCockpitDeckState extends ConsumerState<HeadunitCockpitDeck> {
           ),
 
           const SizedBox(height: 8),
+
+          if (ref.watch(visualizerStyleProvider) != VisualizerStyle.off) ...[
+            const AudioVisualizer(
+              mode: AudioVisualizerMode.compact,
+              bandCount: 20,
+              height: 22,
+            ),
+            const SizedBox(height: 6),
+          ],
 
           // High-visibility interactive RPM progress bar + scrub slider
           F1TelemetryProgressBar(
@@ -384,16 +396,17 @@ class _DeckArtwork extends StatelessWidget {
         border: Border.all(color: accent.withValues(alpha: 0.45), width: 1.5),
       ),
       clipBehavior: Clip.antiAlias,
-      child: url != null && url!.isNotEmpty
-          ? Image.network(
-              url!,
-              fit: BoxFit.cover,
-              errorBuilder: (_, _, _) => const Icon(
-                Icons.music_note_rounded,
-                size: 40,
-              ),
-            )
-          : const Icon(Icons.music_note_rounded, size: 40),
+      child: SonaArtwork(
+        url: url,
+        width: size,
+        height: size,
+        isThumbnail: true,
+        cacheDimension: 260,
+        placeholder: const Icon(
+          Icons.music_note_rounded,
+          size: 40,
+        ),
+      ),
     );
   }
 }

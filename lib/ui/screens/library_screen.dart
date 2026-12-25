@@ -7,6 +7,7 @@ import '../../models/playlist.dart';
 import '../../models/track.dart';
 import '../../state/providers.dart';
 import '../widgets/add_to_playlist_sheet.dart';
+import '../widgets/discovery_feed.dart';
 import '../widgets/f1_widgets.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/headunit_layout.dart';
@@ -59,6 +60,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     );
     if (name != null && name.isNotEmpty) {
       await ref.read(databaseServiceProvider).createPlaylist(name);
+      if (mounted) setState(() => _section = 1);
     }
   }
 
@@ -160,16 +162,19 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
               0 => _TrackListView(
                   tracks: favorites,
                   emptyLabel: _filterQuery.isEmpty
-                      ? 'No favorites yet.'
+                      ? 'No favorites yet — explore picks below.'
                       : 'No matching favorites.',
+                  showDiscovery: _filterQuery.isEmpty,
+                  lastPlayed: history,
                   onPlay: (i) => handler.playTracks(favorites, startIndex: i),
                 ),
               1 => _PlaylistsView(playlists: playlists),
               _ => _TrackListView(
                   tracks: history,
                   emptyLabel: _filterQuery.isEmpty
-                      ? 'No listening history yet.'
+                      ? 'No listening history yet — start with these picks.'
                       : 'No matching history.',
+                  showDiscovery: _filterQuery.isEmpty,
                   onPlay: (i) => handler.playTracks(history, startIndex: i),
                 ),
             },
@@ -185,21 +190,44 @@ class _TrackListView extends ConsumerWidget {
     required this.tracks,
     required this.emptyLabel,
     required this.onPlay,
+    this.showDiscovery = false,
+    this.lastPlayed = const [],
   });
 
   final List<Track> tracks;
   final String emptyLabel;
   final void Function(int index) onPlay;
+  final bool showDiscovery;
+  final List<Track> lastPlayed;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final bottomPad = HeadunitLayout.isHeadunit(context) ? 24.0 : 180.0;
     if (tracks.isEmpty) {
-      return Center(child: Text(emptyLabel));
+      if (!showDiscovery) {
+        return Center(child: Text(emptyLabel));
+      }
+      return ListView(
+        padding: EdgeInsets.only(top: 6, bottom: bottomPad),
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+            child: Text(
+              emptyLabel,
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+          ),
+          if (lastPlayed.isNotEmpty) ...[
+            LastPlayedStrip(tracks: lastPlayed),
+            const SizedBox(height: 4),
+          ],
+          const RecommendationsSection(),
+        ],
+      );
     }
     final handler = ref.read(audioHandlerProvider);
     final snap = ref.watch(playbackSnapshotProvider).value;
 
-    final bottomPad = HeadunitLayout.isHeadunit(context) ? 24.0 : 180.0;
     return ListView.builder(
       padding: EdgeInsets.only(bottom: bottomPad),
       itemCount: tracks.length,

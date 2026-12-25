@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../models/appearance_config.dart';
 import 'f1_widgets.dart';
+import 'sona_artwork.dart';
 
 /// Shared adaptive F1 tarmac/carbon backdrop rendered behind HomeScreen and
 /// NowPlayingScreen.
@@ -72,12 +73,11 @@ class SonaBackdrop extends StatelessWidget {
           baseColor: baseColor,
           isDark: isDark,
           child: artworkUrl != null && artworkUrl!.isNotEmpty
-              ? Image.network(
-                  artworkUrl!,
-                  fit: BoxFit.cover,
-                  cacheWidth: 180,
-                  cacheHeight: 180,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              ? SonaArtwork(
+                  url: artworkUrl,
+                  isThumbnail: true,
+                  cacheDimension: 180,
+                  placeholder: const SizedBox.shrink(),
                 )
               : null,
         ),

@@ -10,6 +10,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileInputStream
@@ -19,9 +20,12 @@ class MainActivity : AudioServiceActivity() {
     private val homeWidgetChannelName = "com.local.sona/home_widget"
     private val ytExtractorChannelName = "com.local.sona/yt_extractor"
     private val ytRecorderChannelName = "com.local.sona/yt_recorder"
+    private val visualizerChannelName = "com.local.sona/visualizer"
+    private val visualizerFftChannelName = "com.local.sona/visualizer_fft"
     private var homeWidgetChannel: MethodChannel? = null
     private var ytExtractor: YouTubeWebViewExtractor? = null
     private var poTokenGenerator: PoTokenGenerator? = null
+    private var audioVisualizerBridge: AudioVisualizerBridge? = null
     private var pendingWidgetAction: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -227,9 +231,39 @@ class MainActivity : AudioServiceActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        val vizBridge = AudioVisualizerBridge(this)
+        audioVisualizerBridge = vizBridge
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, visualizerFftChannelName)
+            .setStreamHandler(vizBridge)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, visualizerChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "hasPermission" -> result.success(vizBridge.hasPermission())
+                    "requestPermission" -> vizBridge.requestPermission(result)
+                    "setEnabled" -> {
+                        val enable = call.argument<Boolean>("enabled") ?: false
+                        result.success(vizBridge.setEnabled(enable))
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        if (audioVisualizerBridge?.onRequestPermissionsResult(requestCode, grantResults) == true) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     override fun onDestroy() {
+        audioVisualizerBridge?.dispose()
+        audioVisualizerBridge = null
         poTokenGenerator?.dispose()
         poTokenGenerator = null
         ytExtractor?.dispose()

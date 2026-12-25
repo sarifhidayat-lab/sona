@@ -168,7 +168,7 @@ class EqProfile {
     }
 
     if (normalizerEnabled) {
-      filters.add('dynaudnorm=f=150:g=15:p=0.95');
+      filters.add('dynaudnorm=f=250:g=31:p=0.90:m=3.0:c=1');
     }
 
     if (filters.isEmpty) return '';

@@ -72,6 +72,75 @@ class YouTubeWebViewExtractor(
             window.__sonaAudioMime = '';
             window.__sonaAudioSb = null;
             window.__sonaRecDone = false;
+            window.__sonaWroteInit = false;
+            window.__sonaLastClusterTc = -1;
+            window.__sonaDropCluster = false;
+
+            function readVintLen(b) {
+              if (!b) return 1;
+              var mask = 0x80, len = 1;
+              while (len <= 8 && (b & mask) === 0) { mask >>= 1; len++; }
+              return len;
+            }
+
+            function findSeq(u8, b0, b1, b2, b3, from) {
+              var end = u8.length - 4;
+              for (var i = from; i <= end; i++) {
+                if (u8[i] === b0 && u8[i + 1] === b1 && u8[i + 2] === b2 && u8[i + 3] === b3) {
+                  return i;
+                }
+              }
+              return -1;
+            }
+
+            function readWebmClusterTc(u8, offset) {
+              if (offset + 6 >= u8.length) return -1;
+              var sizeLen = readVintLen(u8[offset + 4]);
+              var p = offset + 4 + sizeLen;
+              if (p + 2 >= u8.length || u8[p] !== 0xE7) return -1;
+              var tcLen = u8[p + 1] & 0x7F;
+              if (tcLen <= 0 || tcLen > 6 || p + 2 + tcLen > u8.length) return -1;
+              var tc = 0;
+              for (var i = 0; i < tcLen; i++) tc = tc * 256 + u8[p + 2 + i];
+              return tc;
+            }
+
+            function filterWebmChunk(u8) {
+              var isEbml = u8.length >= 4 && u8[0] === 0x1A && u8[1] === 0x45 && u8[2] === 0xDF && u8[3] === 0xA3;
+              if (isEbml) {
+                if (!window.__sonaWroteInit) {
+                  window.__sonaWroteInit = true;
+                  window.__sonaDropCluster = false;
+                  var cIdx = findSeq(u8, 0x1F, 0x43, 0xB6, 0x75, 4);
+                  if (cIdx > 0) {
+                    var tc0 = readWebmClusterTc(u8, cIdx);
+                    if (tc0 >= 0) window.__sonaLastClusterTc = tc0;
+                  }
+                  return u8;
+                }
+                // Duplicate EBML init segment mid-stream: skip header, keep only new Cluster if present.
+                var nextC = findSeq(u8, 0x1F, 0x43, 0xB6, 0x75, 4);
+                if (nextC < 0) {
+                  window.__sonaDropCluster = true;
+                  return null;
+                }
+                u8 = u8.subarray(nextC);
+              }
+              var isCluster = u8.length >= 4 && u8[0] === 0x1F && u8[1] === 0x43 && u8[2] === 0xB6 && u8[3] === 0x75;
+              if (isCluster) {
+                if (!window.__sonaWroteInit) return null;
+                var tc = readWebmClusterTc(u8, 0);
+                if (tc >= 0 && tc <= window.__sonaLastClusterTc) {
+                  window.__sonaDropCluster = true;
+                  return null;
+                }
+                if (tc >= 0) window.__sonaLastClusterTc = tc;
+                window.__sonaDropCluster = false;
+                return u8;
+              }
+              // Continuation bytes of the previous chunk
+              return window.__sonaDropCluster ? null : u8;
+            }
 
             function toB64(u8) {
               var CHUNK = 0x8000;
@@ -113,20 +182,26 @@ class YouTubeWebViewExtractor(
                                 window.__sonaAudioMime = m;
                                 window.__sonaAudioChunks = 0;
                                 window.__sonaAudioBytes = 0;
+                                window.__sonaWroteInit = false;
+                                window.__sonaLastClusterTc = -1;
+                                window.__sonaDropCluster = false;
                                 window.parent.SonaYTInlineRec.onReset(recId, m);
                               }
-                              window.__sonaAudioChunks++;
-                              window.__sonaAudioBytes += u8.byteLength;
-                              var v = document.querySelector('video');
-                              var dur = (v && isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
-                              var bufEnd = 0;
-                              try {
-                                if (sb.buffered && sb.buffered.length > 0) {
-                                  bufEnd = sb.buffered.end(sb.buffered.length - 1);
-                                }
-                              } catch (e) {}
-                              var prog = dur > 0 ? Math.min(0.99, Math.max(0, bufEnd / dur)) : 0;
-                              window.parent.SonaYTInlineRec.onChunk(recId, toB64(u8), prog);
+                              var emitU8 = (m.indexOf('webm') >= 0) ? filterWebmChunk(u8) : u8;
+                              if (emitU8 && emitU8.byteLength > 0) {
+                                window.__sonaAudioChunks++;
+                                window.__sonaAudioBytes += emitU8.byteLength;
+                                var v = document.querySelector('video');
+                                var dur = (v && isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
+                                var bufEnd = 0;
+                                try {
+                                  if (sb.buffered && sb.buffered.length > 0) {
+                                    bufEnd = sb.buffered.end(sb.buffered.length - 1);
+                                  }
+                                } catch (e) {}
+                                var prog = dur > 0 ? Math.min(0.99, Math.max(0, bufEnd / dur)) : 0;
+                                window.parent.SonaYTInlineRec.onChunk(recId, toB64(emitU8), prog);
+                              }
                             }
                           }
                         }
@@ -553,9 +628,9 @@ class YouTubeWebViewExtractor(
                             return;
                           }
 
-                          if (!userPaused && bufEnd > 4.0 && (bufEnd - v.currentTime) > 4.0) {
+                          if (!userPaused && bufEnd > 6.0 && (bufEnd - v.currentTime) > 6.0) {
                             try {
-                              v.currentTime = Math.max(v.currentTime, bufEnd - 2.0);
+                              v.currentTime = Math.max(v.currentTime, bufEnd - 1.5);
                             } catch (e) {}
                           }
                         }

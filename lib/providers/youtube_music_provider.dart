@@ -232,6 +232,164 @@ class YouTubeMusicProvider implements MusicProvider {
     return tracks;
   }
 
+  /// Queries YouTube Music's `WEB_REMIX` `/next` Radio mix (`RDAMVM<videoId>`)
+  /// for related songs seeded from [videoId]. No login required.
+  Future<List<Track>> getUpNextRecommendations(
+    String videoId, {
+    int limit = 15,
+  }) async {
+    if (videoId.trim().isEmpty) return const [];
+    final uri = Uri.parse(
+      'https://music.youtube.com/youtubei/v1/next?prettyPrint=false',
+    );
+    final body = jsonEncode({
+      'context': {
+        'client': {
+          'clientName': 'WEB_REMIX',
+          'clientVersion': '1.20250101.01.00',
+          'hl': 'en',
+          'gl': 'US',
+        },
+      },
+      'videoId': videoId,
+      'playlistId': 'RDAMVM$videoId',
+      'isAudioOnly': true,
+    });
+
+    final resp = await _http
+        .post(
+          uri,
+          headers: const {
+            'Content-Type': 'application/json',
+            'Origin': 'https://music.youtube.com',
+            'Referer': 'https://music.youtube.com/',
+            'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                    '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          },
+          body: body,
+        )
+        .timeout(const Duration(seconds: 8));
+
+    if (resp.statusCode != 200) return const [];
+    final json = jsonDecode(resp.body) as Map<String, dynamic>;
+    return parseUpNextPanel(json, seedVideoId: videoId, limit: limit);
+  }
+
+  /// Parses `playlistPanelVideoRenderer` entries from a `WEB_REMIX` `/next`
+  /// response, upgrading thumbnails to `=w544-h544` and skipping [seedVideoId].
+  static List<Track> parseUpNextPanel(
+    Map<String, dynamic> json, {
+    required String seedVideoId,
+    int limit = 15,
+  }) {
+    final out = <Track>[];
+    final seen = <String>{seedVideoId};
+
+    void walk(dynamic node) {
+      if (out.length >= limit) return;
+      if (node is Map<String, dynamic>) {
+        final renderer = node['playlistPanelVideoRenderer'];
+        if (renderer is Map<String, dynamic>) {
+          final track = _parsePanelVideoRenderer(renderer);
+          if (track != null && seen.add(track.id)) {
+            out.add(track);
+          }
+          return;
+        }
+        for (final value in node.values) {
+          if (out.length >= limit) break;
+          walk(value);
+        }
+      } else if (node is List) {
+        for (final item in node) {
+          if (out.length >= limit) break;
+          walk(item);
+        }
+      }
+    }
+
+    walk(json);
+    return out;
+  }
+
+  static Track? _parsePanelVideoRenderer(Map<String, dynamic> renderer) {
+    final videoId = renderer['videoId']?.toString();
+    if (videoId == null || videoId.isEmpty) return null;
+
+    final titleRuns = (renderer['title']?['runs'] as List<dynamic>?) ?? const [];
+    final title =
+        titleRuns.map((r) => (r as Map)['text']?.toString() ?? '').join().trim();
+    if (title.isEmpty) return null;
+
+    final bylineRuns =
+        (renderer['shortBylineText']?['runs'] as List<dynamic>?) ?? const [];
+    final longBylineRuns =
+        (renderer['longBylineText']?['runs'] as List<dynamic>?) ?? const [];
+    final artistRuns = bylineRuns.isNotEmpty ? bylineRuns : longBylineRuns;
+    var artist = 'Unknown Artist';
+    for (final r in artistRuns) {
+      final text = ((r as Map)['text']?.toString() ?? '').trim();
+      if (text.isNotEmpty && text != '•' && text != '·') {
+        artist = text;
+        break;
+      }
+    }
+
+    final lengthText = renderer['lengthText']?['runs'] is List &&
+            (renderer['lengthText']['runs'] as List).isNotEmpty
+        ? (renderer['lengthText']['runs'].first as Map)['text']?.toString() ?? ''
+        : renderer['lengthText']?['simpleText']?.toString() ?? '';
+    final duration = _parseDurationTextStatic(lengthText) ?? Duration.zero;
+
+    String? artwork;
+    final thumbs = renderer['thumbnail']?['thumbnails'] as List<dynamic>?;
+    if (thumbs != null && thumbs.isNotEmpty) {
+      final last = thumbs.last as Map<String, dynamic>;
+      artwork = (last['url'] as String?)
+          ?.replaceAll(RegExp(r'=w\d+-h\d+'), '=w544-h544');
+    }
+
+    return Track(
+      id: videoId,
+      source: MusicSource.youtubeMusic,
+      title: title,
+      artist: artist,
+      duration: duration,
+      artworkUrl: artwork,
+      sourceUrl: 'https://music.youtube.com/watch?v=$videoId',
+    );
+  }
+
+  /// Zero-login cold-start discovery picks for fresh installs with no history.
+  Future<List<Track>> getTrendingPicks({int limit = 15}) async {
+    const queries = ['top hits 2026', 'popular songs', 'indie chill mix'];
+    for (final q in queries) {
+      try {
+        final tracks = await _searchInnerTubeSongs(q, limit: limit);
+        if (tracks.isNotEmpty) return tracks;
+      } catch (_) {}
+    }
+    return const [];
+  }
+
+  static Duration? _parseDurationTextStatic(String text) {
+    final match =
+        RegExp(r'^(\d{1,2}):(\d{2})(?::(\d{2}))?$').firstMatch(text.trim());
+    if (match == null) return null;
+    if (match.group(3) != null) {
+      return Duration(
+        hours: int.parse(match.group(1)!),
+        minutes: int.parse(match.group(2)!),
+        seconds: int.parse(match.group(3)!),
+      );
+    }
+    return Duration(
+      minutes: int.parse(match.group(1)!),
+      seconds: int.parse(match.group(2)!),
+    );
+  }
+
   void _collectMusicRenderers(
     dynamic node,
     List<Track> out,

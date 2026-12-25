@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../services/app_audio_handler.dart';
 import 'f1_widgets.dart';
 import 'glass_surface.dart';
+import 'sona_artwork.dart';
 
 /// Detached floating F1 cockpit telemetry mini player docked above the nav bar.
 /// Supports horizontal swipe to skip next / previous and Hero artwork transition.
@@ -61,19 +62,17 @@ class MiniPlayer extends StatelessWidget {
                     child: SizedBox(
                       width: 44,
                       height: 44,
-                      child: track.artworkUrl != null &&
-                              track.artworkUrl!.isNotEmpty
-                          ? Image.network(
-                              track.artworkUrl!,
-                              fit: BoxFit.cover,
-                              cacheWidth: 110,
-                              cacheHeight: 110,
-                              errorBuilder: (_, _, _) => const Icon(
-                                Icons.music_note_rounded,
-                                size: 22,
-                              ),
-                            )
-                          : const Icon(Icons.music_note_rounded, size: 22),
+                      child: SonaArtwork(
+                        url: track.artworkUrl,
+                        width: 44,
+                        height: 44,
+                        isThumbnail: true,
+                        cacheDimension: 110,
+                        placeholder: const Icon(
+                          Icons.music_note_rounded,
+                          size: 22,
+                        ),
+                      ),
                     ),
                   ),
                 ),

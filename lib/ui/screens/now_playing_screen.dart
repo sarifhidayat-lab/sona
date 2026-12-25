@@ -2,15 +2,18 @@ import 'package:flutter/material.dart' hide RepeatMode;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/track.dart';
+import '../../models/visualizer_style.dart';
 import '../../services/app_audio_handler.dart';
 import '../../services/audio_output_service.dart';
 import '../../state/providers.dart';
 import '../widgets/add_to_playlist_sheet.dart';
+import '../widgets/audio_visualizer.dart';
 import '../widgets/f1_widgets.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/headunit_layout.dart';
 import '../widgets/lyrics_view.dart';
 import '../widgets/queue_sheet.dart';
+import '../widgets/sona_artwork.dart';
 import '../widgets/sona_backdrop.dart';
 import '../widgets/switch_source_sheet.dart';
 import 'equalizer_screen.dart';
@@ -34,6 +37,7 @@ class NowPlayingScreen extends ConsumerStatefulWidget {
 class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
   double? _dragFraction;
   bool _showLyrics = false;
+  bool _showVisualizer = false;
 
   void _showSpeedSheet(AppAudioHandler handler, double current) {
     const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -198,13 +202,23 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
                                       position: snap.position,
                                       onSeek: handler.seek,
                                     )
-                                  : Center(
-                                      key: ValueKey('art_${track.key}'),
-                                      child: _F1ArtworkFrame(
-                                        track: track,
-                                        accent: accent,
-                                      ),
-                                    ),
+                                  : _showVisualizer
+                                      ? AudioVisualizer(
+                                          key: ValueKey('viz_${track.key}'),
+                                          mode: AudioVisualizerMode.full,
+                                          allowTapToCycle: true,
+                                          centerChild: _F1ArtworkFrame(
+                                            track: track,
+                                            accent: accent,
+                                          ),
+                                        )
+                                      : Center(
+                                          key: ValueKey('art_${track.key}'),
+                                          child: _F1ArtworkFrame(
+                                            track: track,
+                                            accent: accent,
+                                          ),
+                                        ),
                             ),
                           ),
                           const SizedBox(height: 12),
@@ -518,8 +532,27 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
                                 label: 'Lyrics',
                                 icon: Icons.lyrics_outlined,
                                 active: _showLyrics,
-                                onTap: () =>
-                                    setState(() => _showLyrics = !_showLyrics),
+                                onTap: () => setState(() {
+                                  _showLyrics = !_showLyrics;
+                                  if (_showLyrics) _showVisualizer = false;
+                                }),
+                              ),
+                              F1TelemetryBadge(
+                                label: 'Viz',
+                                icon: Icons.equalizer_rounded,
+                                active: _showVisualizer,
+                                onTap: () {
+                                  if (ref.read(visualizerStyleProvider) ==
+                                      VisualizerStyle.off) {
+                                    ref
+                                        .read(visualizerStyleProvider.notifier)
+                                        .setStyle(VisualizerStyle.bars);
+                                  }
+                                  setState(() {
+                                    _showVisualizer = !_showVisualizer;
+                                    if (_showVisualizer) _showLyrics = false;
+                                  });
+                                },
                               ),
                               F1TelemetryBadge(
                                 label: 'EQ',
@@ -732,7 +765,7 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
 
                     const SizedBox(height: 10),
 
-                    // Framed Artwork Housing OR Auto-Scrolling Lyrics
+                    // Framed Artwork Housing OR Auto-Scrolling Lyrics OR Visualizer
                     Expanded(
                       child: AnimatedSwitcher(
                         duration: const Duration(milliseconds: 240),
@@ -743,13 +776,23 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
                                 position: snap.position,
                                 onSeek: handler.seek,
                               )
-                            : Center(
-                                key: ValueKey('art_${track.key}'),
-                                child: _F1ArtworkFrame(
-                                  track: track,
-                                  accent: accent,
-                                ),
-                              ),
+                            : _showVisualizer
+                                ? AudioVisualizer(
+                                    key: ValueKey('viz_${track.key}'),
+                                    mode: AudioVisualizerMode.full,
+                                    allowTapToCycle: true,
+                                    centerChild: _F1ArtworkFrame(
+                                      track: track,
+                                      accent: accent,
+                                    ),
+                                  )
+                                : Center(
+                                    key: ValueKey('art_${track.key}'),
+                                    child: _F1ArtworkFrame(
+                                      track: track,
+                                      accent: accent,
+                                    ),
+                                  ),
                       ),
                     ),
 
@@ -818,6 +861,17 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
                     ),
 
                     const SizedBox(height: 8),
+
+                    if (!_showVisualizer &&
+                        ref.watch(visualizerStyleProvider) !=
+                            VisualizerStyle.off) ...[
+                      const AudioVisualizer(
+                        mode: AudioVisualizerMode.compact,
+                        bandCount: 28,
+                        height: 24,
+                      ),
+                      const SizedBox(height: 6),
+                    ],
 
                     // Segmented F1 RPM Bar + Smooth Scrubbing Slider
                     F1TelemetryProgressBar(
@@ -966,8 +1020,28 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
                             label: 'Lyrics',
                             icon: Icons.lyrics_outlined,
                             active: _showLyrics,
-                            onTap: () =>
-                                setState(() => _showLyrics = !_showLyrics),
+                            onTap: () => setState(() {
+                              _showLyrics = !_showLyrics;
+                              if (_showLyrics) _showVisualizer = false;
+                            }),
+                          ),
+                          const SizedBox(width: 8),
+                          F1TelemetryBadge(
+                            label: 'Viz',
+                            icon: Icons.equalizer_rounded,
+                            active: _showVisualizer,
+                            onTap: () {
+                              if (ref.read(visualizerStyleProvider) ==
+                                  VisualizerStyle.off) {
+                                ref
+                                    .read(visualizerStyleProvider.notifier)
+                                    .setStyle(VisualizerStyle.bars);
+                              }
+                              setState(() {
+                                _showVisualizer = !_showVisualizer;
+                                if (_showVisualizer) _showLyrics = false;
+                              });
+                            },
                           ),
                           const SizedBox(width: 8),
                           F1TelemetryBadge(
@@ -1076,13 +1150,12 @@ class _F1ArtworkFrame extends StatelessWidget {
           borderRadius: BorderRadius.circular(12.5),
           child: Hero(
             tag: 'artwork_${track.key}',
-            child: track.artworkUrl != null && track.artworkUrl!.isNotEmpty
-                ? Image.network(
-                    track.artworkUrl!,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => _fallback(),
-                  )
-                : _fallback(),
+            child: SonaArtwork(
+              url: track.artworkUrl,
+              isThumbnail: false,
+              cacheDimension: 544,
+              placeholder: _fallback(),
+            ),
           ),
         ),
       ),

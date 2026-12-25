@@ -1,6 +1,6 @@
 # Sona (`v1.2.0`)
 
-An F1-automotive-inspired, lossless-capable Flutter music player built on `media_kit` (`libmpv`), `audio_service`, Riverpod, and SQLite — with **no login required**.
+A lossless-capable Flutter music player built on `media_kit` (`libmpv`), `audio_service`, Riverpod, and SQLite — with **no login required**.
 
 ## Screenshots
 
@@ -22,7 +22,7 @@ An F1-automotive-inspired, lossless-capable Flutter music player built on `media
 
 ## Features
 
-- **F1 Automotive Cockpit & Headunit UI**:
+- **Cockpit & Headunit UI**:
   - Asphalt tarmac & AMOLED dark modes, subtle carbon-weave surfaces, chamfered telemetry panels, segmented RPM progress bars, tabular lap-time readouts, and F1 constructor livery accents (Racing Red, Papaya, Petronas Teal, Oracle Blue, Racing Green, Telemetry Amber).
   - Responsive **Headunit Cockpit Deck** (`HeadunitLayout`) for wide/landscape car displays.
 - **Multi-Source Playback (No Login Required)**:

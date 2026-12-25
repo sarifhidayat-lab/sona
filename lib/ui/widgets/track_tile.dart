@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../models/track.dart';
 import 'headunit_layout.dart';
+import 'sona_artwork.dart';
 
 /// Fast, non-blurred motorsport telemetry track row so scrolling stays locked
 /// at 60/120fps on both iOS and Android.
@@ -151,15 +152,14 @@ class _ArtworkThumb extends StatelessWidget {
       child: SizedBox(
         width: 46,
         height: 46,
-        child: url != null && url!.isNotEmpty
-            ? Image.network(
-                url!,
-                fit: BoxFit.cover,
-                cacheWidth: 120,
-                cacheHeight: 120,
-                errorBuilder: (_, _, _) => _placeholder(isDark),
-              )
-            : _placeholder(isDark),
+        child: SonaArtwork(
+          url: url,
+          width: 46,
+          height: 46,
+          isThumbnail: true,
+          cacheDimension: 120,
+          placeholder: _placeholder(isDark),
+        ),
       ),
     );
   }
